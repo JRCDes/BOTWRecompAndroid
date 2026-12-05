@@ -103,9 +103,11 @@ val prepareBotwRecompAndroid by tasks.registering {
     val uiIcons = repo.resolve("assets/artwork/ui-icons-v2@3x.png")
     val sheikahIcons = repo.resolve("assets/artwork/ui-icons-sheikah-v3@3x.png")  // (the approved illustrated icons, v3)
     val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so")
+    val bundledDrivers = deps.resolve("drivers").listFiles { f -> f.isFile && f.name.endsWith(".zip") }?.toList() ?: listOf()
     inputs.files(smaa, font, icon, background, touchSkin, touchActions, uiIcons, sheikahIcons)
     inputs.files(karla)
     inputs.files(libs.map { deps.resolve("lib/$it") }.filter { it.exists() })
+    inputs.files(bundledDrivers)
     if (deps.resolve("gen").exists()) inputs.dir(deps.resolve("gen"))  // (the game code's builder, below)
     inputs.files(listOf("tools/gen.py", "tools/lifter.py", "tools/analyze.py", "tools/nso.py", "tools/passes.py", "tools/patches.py",
                         "tools/simd_c.py", "tools/gamelib_entry.c", "runtime/cpu.h",
@@ -133,6 +135,12 @@ val prepareBotwRecompAndroid by tasks.registering {
         uiIcons.copyTo(out.resolve("assets/res/ui-icons@3x.png"), overwrite = true)
         sheikahIcons.copyTo(out.resolve("assets/res/ui-icons-sheikah@3x.png"), overwrite = true)
         icon.copyTo(out.resolve("res/mipmap-xxxhdpi/ic_launcher.png"), overwrite = true)
+        val driversOut = out.resolve("assets/drivers")
+        driversOut.deleteRecursively()
+        if (bundledDrivers.isNotEmpty()) {
+            driversOut.mkdirs()
+            for (d in bundledDrivers) d.copyTo(driversOut.resolve(d.name), overwrite = true)
+        }
         // the game code's builder (docs/las/ANDROID-PORT.md, Fase 6; android/deps/build_gen_deps.sh): its programs and
         // libraries as native libraries (Android runs binaries only from nativeLibraryDir), the rest as assets/gen
         // (runtime/gamebuild.c; unpacked by BOTWRecompAndroidActivity)

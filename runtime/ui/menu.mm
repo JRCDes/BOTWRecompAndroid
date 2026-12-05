@@ -46,6 +46,8 @@ const char *vk_fg_dll_path(void);
 
 // ------------------------------------------------------------------ state shared with the main thread
 static std::atomic<bool> g_open{false};
+static std::atomic<bool> g_toggle_req{false};
+void menu_request_toggle(void) { g_toggle_req.store(true); }
 static std::atomic<bool> g_text_busy{false};  // a text field / the on-screen keyboard has the keys (render thread: ui_text_busy)
 static std::atomic<bool> g_want_fullscreen_apply{false};
 
@@ -299,6 +301,7 @@ bool menu_handle_event(const SDL_Event *e) {
 }
 
 void menu_apply_window_requests(void *win) {
+    if (g_toggle_req.exchange(false)) set_open(!g_open.load());
     SDL_Window *w = (SDL_Window *)win;
     g_pixel_density = SDL_GetWindowPixelDensity(w);
     {  // (the performance overlay sizes itself in Android's dp, as Swap2-Native's: ui/perf_overlay.mm)
@@ -693,6 +696,10 @@ static void tab_display(void) {
                "The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is "
                "flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. "
                "Applies at once.");
+    {
+        bool launcher_dual_screen_row(void);
+        launcher_dual_screen_row();
+    }
     {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
         const char *why = "";
         int st = vk_fg_status(&why);
@@ -919,6 +926,13 @@ static void tab_quit(float scale, bool in_game) {
     if (opt_button("Return to start", in_game ? d1 : "You're on the start screen.", "Return", ui::S_HOME))
         ImGui::OpenPopup("##quit_start");
     if (opt_button("Close app", d2, "Close", ui::S_EXIT)) ImGui::OpenPopup("##quit_app");
+    opt_group_end();
+#ifdef __ANDROID__
+    {
+        void launcher_lan_sync_ui(bool in_game);
+        launcher_lan_sync_ui(in_game);
+    }
+#endif
     opt_end();
     // (each asks first: progress since the last save is lost; Cancel, B or back keeps the game)
     bool start = ui::confirm("##quit_start", "Return to the start screen?", d1, "Return to start", true) == 1;

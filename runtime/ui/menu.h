@@ -20,6 +20,8 @@ bool menu_is_open(void);
 bool menu_text_field_active(void);
 // Main thread: apply window requests (fullscreen) made from the menu.
 void menu_apply_window_requests(void *sdl_window);
+// Any thread: request toggling the in-game overlay menu on the main thread.
+void menu_request_toggle(void);
 
 #if defined(__APPLE__) && defined(__OBJC__)
 // Render thread: draw the overlay into the drawable after the game image (no-op while closed).

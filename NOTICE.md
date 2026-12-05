@@ -37,3 +37,8 @@ its `runtime/coop.c`, the game addresses and structures found by its analysis, a
 
 **From Swap2-Native's Banana Native** (MIT): the write-fault run in `runtime/platform/android.c` (`wt_frun`) follows its
 `fault_run` (6624426f).
+
+**Bundled Vulkan Drivers ([Mesa 3D / Freedreno Turnip](https://gitlab.freedesktop.org/mesa/mesa)):** APKs built with
+`android/deps/fetch_drivers.sh` bundle open-source Mesa Turnip driver packages (`Turnip_v27.0.0-R3.zip`,
+`Turnip_v26.3.0-R6-Oneui.zip`) built from upstream Mesa by [StevenMXZ/Adreno-Tools-Drivers](https://github.com/StevenMXZ/Adreno-Tools-Drivers)
+under Mesa's permissive MIT / Khronos / BSD-style licenses.

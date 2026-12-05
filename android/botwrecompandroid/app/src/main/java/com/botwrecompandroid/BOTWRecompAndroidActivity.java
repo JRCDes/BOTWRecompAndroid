@@ -94,6 +94,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeDlcDone(int result, String detail);
     private static BOTWRecompAndroidActivity self;
     private WatchMapServer watchMap;
+    private ThorPresentation thorPresentation;
+    private LanSaveSync lanSync;
     private CoopVoiceTest coopVoiceTest;
     private CoopVoiceRoom coopVoiceRoom;
 
@@ -117,8 +119,11 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             File gen = new File(getFilesDir(), "gen");
             unpackGen(gen);
             setenv("LARECOMP_GEN_DIR", gen.getAbsolutePath());
-            if (getIntent() != null && SYSTEM_DRIVER.equals(getIntent().getAction())) dropCustomDriver();
-            File driver = customDriver();
+            if (getIntent() != null && SYSTEM_DRIVER.equals(getIntent().getAction())) {
+                setDriverMode(this, "system");
+                dropCustomDriver();
+            }
+            File driver = resolveVulkanDriver();
             setenv("LARECOMP_VK_DRIVER", driver != null ? driver.getAbsolutePath() : "");
             // testing: the runtime's LARECOMP_* switches from the launch intent, separated by commas (adb shell drops
             // the quotes around spaces), e.g. LARECOMP_VK_DRIVER= is the system driver:
@@ -157,6 +162,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
         watchMap = new WatchMapServer(this);
+        thorPresentation = new ThorPresentation(this);
+        lanSync = new LanSaveSync(this);
         coopVoiceTest = new CoopVoiceTest(this);
         coopVoiceRoom = new CoopVoiceRoom(this);
         if (getIntent() != null && WatchMapServer.ACTION.equals(getIntent().getAction()))
@@ -168,6 +175,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         super.onResume();
         stats.post(report);
         if (watchMap != null) watchMap.resume();
+        if (thorPresentation != null) thorPresentation.resume();
+        if (lanSync != null) lanSync.resume();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(true);
         if (gameOn) GameKeepAlive.ensure(this);  // (refused from the background earlier: asked again while the screen shows)
     }
@@ -177,6 +186,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         stats.removeCallbacks(report);
         if (coopVoiceTest != null) coopVoiceTest.close();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(false);
+        if (lanSync != null) lanSync.pause();
+        if (thorPresentation != null) thorPresentation.pause();
         if (watchMap != null) watchMap.pause();
         super.onPause();
     }
@@ -379,9 +390,85 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // Back to the system's Vulkan driver: the chosen package and its unpacked copy go (from the next start on)
     public static void useSystemDriver() {
         new Thread(() -> {
+            setDriverMode(self, "system");
             self.dropCustomDriver();
             nativeDriverPicked("-");
         }, "driver").start();
+    }
+
+    public static void useBundledDriver(String assetName) {
+        new Thread(() -> {
+            if (assetName == null || assetName.isEmpty()) return;
+            self.dropCustomDriver();
+            setDriverMode(self, "bundled:" + assetName);
+            nativeDriverPicked(assetName);
+        }, "driver").start();
+    }
+
+    public static String bundledDriversList() {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return "";
+        try {
+            String[] list = a.getAssets().list("drivers");
+            if (list == null || list.length == 0) return "";
+            Arrays.sort(list);
+            StringBuilder sb = new StringBuilder();
+            for (String n : list) {
+                if (!n.endsWith(".zip")) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(n);
+            }
+            return sb.toString();
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    public static String currentDriverMode() {
+        BOTWRecompAndroidActivity a = self;
+        return a == null ? "auto" : getDriverMode(a);
+    }
+
+    static String querySaveDir() {
+        try { return nativeSaveDir(); } catch (Throwable t) { return ""; }
+    }
+
+    File prepareSyncImportDir() {
+        return importTmp();
+    }
+
+    void installSaveFromSync(File tmp) throws IOException {
+        installSave(tmp);
+    }
+
+    public static String lanSyncStateJson() {
+        BOTWRecompAndroidActivity a = self;
+        return (a == null || a.lanSync == null) ? "{\"enabled\":false,\"peers\":[]}" : a.lanSync.stateJson();
+    }
+
+    public static void lanSyncSetEnabled(boolean on) {
+        BOTWRecompAndroidActivity a = self;
+        if (a != null && a.lanSync != null) a.lanSync.setEnabled(on);
+    }
+
+    public static void lanSyncSetPin(String pin, boolean requirePin) {
+        BOTWRecompAndroidActivity a = self;
+        if (a != null && a.lanSync != null) a.lanSync.setPin(pin, requirePin);
+    }
+
+    public static void lanSyncPull(String hostPort, String pin) {
+        BOTWRecompAndroidActivity a = self;
+        if (a != null && a.lanSync != null) a.lanSync.pullFrom(hostPort, pin);
+    }
+
+    public static void lanSyncPush(String hostPort, String pin) {
+        BOTWRecompAndroidActivity a = self;
+        if (a != null && a.lanSync != null) a.lanSync.pushTo(hostPort, pin);
+    }
+
+    public static void setDualScreenMode(int mode) {
+        BOTWRecompAndroidActivity a = self;
+        if (a != null && a.thorPresentation != null) a.thorPresentation.setMode(mode);
     }
 
     private void dropCustomDriver() {
@@ -404,6 +491,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             watchMap.showSettings();
         if (intent != null && SYSTEM_DRIVER.equals(intent.getAction())) {
             Log.i(TAG, "shortcut: back to the system driver");
+            setDriverMode(this, "system");
             dropCustomDriver();
             restartApp();
         }
@@ -1432,6 +1520,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 deleteTree(dir);
                 return "";
             }
+            setDriverMode(ctx, "custom");
             return name;
         } catch (Exception e) {
             Log.e(TAG, "driver: " + e);
@@ -1628,8 +1717,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 synchronized (dlgLock) { dlgDone = true; dlgLock.notifyAll(); }
             });
         File[] custom = new File(getExternalFilesDir(null), "drivers").listFiles((dir, n) -> DRIVER_FILE.matcher(n).find());
-        if (custom != null && custom.length > 0)
-            b.setNeutralButton(R.string.driver_system, (d, w) -> { dropCustomDriver(); restartApp(); });
+        if ((custom != null && custom.length > 0) || !"system".equals(getDriverMode(this)))
+            b.setNeutralButton(R.string.driver_system, (d, w) -> {
+                setDriverMode(this, "system");
+                dropCustomDriver();
+                restartApp();
+            });
         b.show();
     }
 
@@ -1740,9 +1833,99 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         }
     }
 
-    // The first driver in <external files>/drivers, in internal storage (copied again only when it changed). A zip's
-    // library is the one its meta.json names (adrenotools' libraryName: packages with support libraries beside it, as
-    // RADV-Xclipse's), else one named like a Vulkan driver, else its only / last .so.
+    private static String getDriverMode(Context ctx) {
+        if (ctx == null) return "auto";
+        return ctx.getSharedPreferences("driver_prefs", MODE_PRIVATE).getString("mode", "auto");
+    }
+
+    private static void setDriverMode(Context ctx, String mode) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences("driver_prefs", MODE_PRIVATE).edit().putString("mode", mode).commit();
+    }
+
+    private static int readAdrenoNumber() {
+        try {
+            File f = new File("/sys/class/kgsl/kgsl-3d0/gpu_model");
+            if (f.exists()) {
+                String s = readSmall(f);
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("Adreno[^0-9]*(\\d+)").matcher(s);
+                if (m.find()) return Integer.parseInt(m.group(1));
+            }
+        } catch (Throwable ignored) { }
+        if ("qcom".equalsIgnoreCase(android.os.Build.HARDWARE)) return 740;
+        return 0;
+    }
+
+    private File resolveVulkanDriver() throws IOException {
+        String mode = getDriverMode(this);
+        if ("system".equals(mode)) return null;
+        if (mode.startsWith("bundled:")) {
+            File b = bundledDriver(mode.substring("bundled:".length()));
+            if (b != null) return b;
+        }
+        File custom = customDriver();
+        if (custom != null) return custom;
+        if ("auto".equals(mode)) {
+            int adreno = readAdrenoNumber();
+            if (adreno >= 600 && adreno < 900) {
+                File b = bundledDriver("Turnip_v27.0.0-R3.zip");
+                if (b != null) return b;
+            }
+        }
+        return null;
+    }
+
+    private File bundledDriver(String assetName) throws IOException {
+        if (assetName == null || assetName.isEmpty() || assetName.contains("/")) return null;
+        String[] list = getAssets().list("drivers");
+        if (list == null || !Arrays.asList(list).contains(assetName)) return null;
+        long ver = 0;
+        try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode(); } catch (Exception ignored) { }
+        File dir = new File(getFilesDir(), "drivers/bundled-" + DRIVER_FILE.matcher(assetName).replaceAll(""));
+        File stamp = new File(dir, ".source");
+        String id = "bundled:" + ver + ":" + assetName;
+        String[] was = stamp.exists() ? readSmall(stamp).split("\n") : new String[0];
+        File lib = was.length == 2 ? new File(dir, was[1]) : null;
+        if (lib != null && id.equals(was[0]) && lib.exists()) return lib;
+        deleteTree(dir);
+        dir.mkdirs();
+        try (InputStream in = getAssets().open("drivers/" + assetName)) {
+            lib = unpackDriverZip(in, dir);
+        }
+        if (lib != null) {
+            try (OutputStream o = new FileOutputStream(stamp)) {
+                o.write((id + "\n" + lib.getName()).getBytes());
+            }
+            Log.i(TAG, "Bundled Vulkan driver: " + assetName + " -> " + lib);
+        }
+        return lib;
+    }
+
+    private File unpackDriverZip(InputStream raw, File dir) throws IOException {
+        File lib = null, named = null, vulkan = null;
+        String libraryName = null;
+        try (ZipInputStream z = new ZipInputStream(raw)) {
+            for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                String n = new File(e.getName()).getName();
+                if (e.isDirectory()) continue;
+                if (n.equals("meta.json")) {
+                    try {
+                        libraryName = new org.json.JSONObject(new String(readAll(z))).optString("libraryName", null);
+                    } catch (org.json.JSONException bad) {
+                        Log.w(TAG, "driver meta.json: " + bad);
+                    }
+                } else if (n.endsWith(".so")) {
+                    lib = copyNoClose(z, new File(dir, n));
+                    if (n.contains("vulkan")) vulkan = lib;
+                }
+            }
+        }
+        if (libraryName != null) named = new File(dir, new File(libraryName).getName());
+        if (named != null && named.exists()) return named;
+        return vulkan != null ? vulkan : lib;
+    }
+
+    // The first driver in <external files>/drivers, in internal storage (copied again only when it changed).
     private File customDriver() throws IOException {
         File src = new File(getExternalFilesDir(null), "drivers");
         src.mkdirs();
@@ -1764,28 +1947,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 lib = copy(in, new File(dir, f.getName().toLowerCase().endsWith(".so") ? f.getName() : "libvulkan_custom.so"));
             }
         } else if (kind == 1) {
-            lib = null;
-            File named = null, vulkan = null;
-            String libraryName = null;
-            try (ZipInputStream z = new ZipInputStream(new FileInputStream(f))) {
-                for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                    String n = new File(e.getName()).getName();
-                    if (e.isDirectory()) continue;
-                    if (n.equals("meta.json")) {
-                        try {
-                            libraryName = new org.json.JSONObject(new String(readAll(z))).optString("libraryName", null);
-                        } catch (org.json.JSONException bad) {
-                            Log.w(TAG, "driver meta.json: " + bad);
-                        }
-                    } else if (n.endsWith(".so")) {
-                        lib = copyNoClose(z, new File(dir, n));
-                        if (n.contains("vulkan")) vulkan = lib;
-                    }
-                }
+            try (InputStream in = new FileInputStream(f)) {
+                lib = unpackDriverZip(in, dir);
             }
-            if (libraryName != null) named = new File(dir, new File(libraryName).getName());
-            if (named != null && named.exists()) lib = named;
-            else if (vulkan != null) lib = vulkan;
         } else {
             Log.w(TAG, "Vulkan driver: " + f.getName() + " is neither a zip nor a library");
             lib = null;

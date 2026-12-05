@@ -75,6 +75,7 @@ Settings g_settings = {
     .present_fifo = -1,
     .dyn_render = -1,
     .depth16 = -1,
+    .dual_screen = -1,
     .event_fps_unlock = false,  // (some events count frames: hle/framepace.c in_event)
     .fps_mode = 1,  // (30: the game's own choice dropped the overworld to 20, where the GPU's clocks settled low)
     .thermal_cap = true,  // (hle/framepace.c: 60 / 45 fps drop to 30 while the phone is too hot)
@@ -224,6 +225,46 @@ static pthread_mutex_t g_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 static Settings g_defaults;  // (the defaults above, kept before the file overrides them: settings_reset_defaults)
 static bool g_have_defaults;
 
+#ifdef __ANDROID__
+static bool strcasestr_ascii(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nl = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < nl && hay[i]) {
+            char a = hay[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+            if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+            if (a != b) break;
+            i++;
+        }
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+static void android_apply_device_defaults(void) {
+    char mfg[PROP_VALUE_MAX] = "", model[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.product.manufacturer", mfg);
+    __system_property_get("ro.product.model", model);
+    if (strcasestr_ascii(mfg, "ayn") && strcasestr_ascii(model, "thor")) {
+        // AYN Thor: 120 Hz 1080p top AMOLED, active fan cooling, built-in Hall-effect controller, 1240x1080 bottom display.
+        g_settings.fps_mode = 4;  // 40 fps (exact 3-vsync cadence at 120 Hz)
+        g_settings.out_lines = 1080;
+        g_settings.upscaler = UPSCALE_SGSR1;
+        g_settings.dual_screen = -1;
+        LOG("[settings] device profile: AYN Thor (%s %s)\n", mfg, model);
+    } else if (strcasestr_ascii(mfg, "samsung") && strcasestr_ascii(model, "SM-S918")) {
+        // Galaxy S23 Ultra: 120 Hz QHD+ AMOLED, Adreno 740, passive cooling.
+        g_settings.fps_mode = 4;  // 40 fps on 120 Hz keeps frame pacing smooth without throttling as hard as 60 fps
+        g_settings.out_lines = OUT_AUTO;  // 1080p cap saves ~4 ms/frame and heat on 1440p screen
+        g_settings.upscaler = UPSCALE_SGSR1;
+        g_settings.thermal_cap = true;
+        LOG("[settings] device profile: Galaxy S23 Ultra (%s %s)\n", mfg, model);
+    }
+}
+#endif
+
 void settings_reset_defaults(void) {
     pthread_mutex_lock(&g_settings_lock);
     if (!g_have_defaults) {
@@ -275,7 +316,12 @@ void settings_reset_defaults(void) {
 
 void settings_load(void) {
     static bool loaded;
-    if (!g_have_defaults) g_defaults = g_settings, g_have_defaults = true;
+    if (!g_have_defaults) {
+#ifdef __ANDROID__
+        android_apply_device_defaults();
+#endif
+        g_defaults = g_settings, g_have_defaults = true;
+    }
     if (loaded) return;
     loaded = true;
     FILE *f = fopen(SETTINGS_FILE, "r");
@@ -339,6 +385,7 @@ void settings_load(void) {
         else if (!strcmp(key, "depth16"))  // (auto / d16 / d32 / d24: vulkan/textures.c depth16)
             g_settings.depth16 = !strcmp(val, "d16") ? 0 : !strcmp(val, "d32") ? 1 : !strcmp(val, "d24") ? 2 : -1;
         else if (!strcmp(key, "log_file")) g_settings.log_file = atoi(val) != 0;
+        else if (!strcmp(key, "dual_screen")) g_settings.dual_screen = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "gpu_model")) snprintf(g_settings.gpu_model, sizeof g_settings.gpu_model, "%s", val);
         else if (!strcmp(key, "driver_env")) snprintf(g_settings.driver_env, sizeof g_settings.driver_env, "%s", val);
         else if (!strcmp(key, "heap_file")) g_settings.heap_file = atoi(val) != 0;
@@ -484,6 +531,7 @@ static void settings_save_locked(void) {
     fprintf(f, "low_ram = %s\n", TRI(g_settings.low_ram));
     fprintf(f, "present_fifo = %s\n", TRI(g_settings.present_fifo));
     fprintf(f, "dyn_render = %s\n", TRI(g_settings.dyn_render));
+    fprintf(f, "dual_screen = %s\n", TRI(g_settings.dual_screen));
     {
         static const char *const d16[] = {"d16", "d32", "d24"};
         fprintf(f, "depth16 = %s\n", g_settings.depth16 >= 0 && g_settings.depth16 <= 2 ? d16[g_settings.depth16] : "auto");

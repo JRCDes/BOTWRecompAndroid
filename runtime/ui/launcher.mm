@@ -645,6 +645,81 @@ static void android_call_int(const char *method, int v) {  // (one int argument)
     env->DeleteLocalRef(act);
 }
 
+static void android_call_bool(const char *method, bool v) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = env->GetObjectClass(act);
+    jmethodID m = env->GetStaticMethodID(c, method, "(Z)V");
+    if (m) env->CallStaticVoidMethod(c, m, (jboolean)v);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(c);
+    env->DeleteLocalRef(act);
+}
+
+static void android_call_str(const char *method, const char *arg) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = env->GetObjectClass(act);
+    jmethodID m = env->GetStaticMethodID(c, method, "(Ljava/lang/String;)V");
+    jstring a = env->NewStringUTF(arg ? arg : "");
+    if (m) env->CallStaticVoidMethod(c, m, a);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (a) env->DeleteLocalRef(a);
+    env->DeleteLocalRef(c);
+    env->DeleteLocalRef(act);
+}
+
+static void android_call_str2(const char *method, const char *arg1, const char *arg2) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = env->GetObjectClass(act);
+    jmethodID m = env->GetStaticMethodID(c, method, "(Ljava/lang/String;Ljava/lang/String;)V");
+    jstring a = env->NewStringUTF(arg1 ? arg1 : "");
+    jstring b = env->NewStringUTF(arg2 ? arg2 : "");
+    if (m) env->CallStaticVoidMethod(c, m, a, b);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (a) env->DeleteLocalRef(a);
+    if (b) env->DeleteLocalRef(b);
+    env->DeleteLocalRef(c);
+    env->DeleteLocalRef(act);
+}
+
+static void android_call_str_bool(const char *method, const char *arg, bool flag) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = env->GetObjectClass(act);
+    jmethodID m = env->GetStaticMethodID(c, method, "(Ljava/lang/String;Z)V");
+    jstring a = env->NewStringUTF(arg ? arg : "");
+    if (m) env->CallStaticVoidMethod(c, m, a, (jboolean)flag);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (a) env->DeleteLocalRef(a);
+    env->DeleteLocalRef(c);
+    env->DeleteLocalRef(act);
+}
+
+static std::string android_call_ret_str(const char *method) {
+    std::string out;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return out;
+    jclass c = env->GetObjectClass(act);
+    jmethodID m = env->GetStaticMethodID(c, method, "()Ljava/lang/String;");
+    jstring s = m ? (jstring)env->CallStaticObjectMethod(c, m) : NULL;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); s = NULL; }
+    if (s) {
+        const char *t = env->GetStringUTFChars(s, NULL);
+        if (t) out = t, env->ReleaseStringUTFChars(s, t);
+        env->DeleteLocalRef(s);
+    }
+    env->DeleteLocalRef(c);
+    env->DeleteLocalRef(act);
+    return out;
+}
+
 // A content:// URI the SDL dialog picked (Import fonts): its name, and a copy of it at an absolute path
 // (BOTWRecompAndroidActivity documentName / copyDocument)
 static std::string android_document_name(const std::string &uri) {
@@ -689,6 +764,7 @@ static bool android_copy_document(const std::string &uri, const std::string &dst
 extern "C" void android_log_file(bool on);
 extern "C" bool vk_adreno_8xx(const char *name);  // (Driver compatibility's Automatic: runtime/nvn/vulkan/device.c)
 extern "C" bool vk_adreno_7xx(const char *name);  // (the present mode's Automatic, #367)
+extern "C" bool vk_inplace_reads_auto(void);
 extern "C" bool vk_turnip_heap_on(int setting);
 extern "C" bool vk_turnip_heap_ram_off(void);  // (an Adreno 6xx with 8 GB or less: #520)
 extern "C" bool vk_lrz_at_start(void);
@@ -1913,6 +1989,165 @@ static void version_rows(bool busy, bool focus) {
     }
 }
 
+#ifdef __ANDROID__
+// Shared dual-screen & Wi-Fi cross-save helpers (used by both launcher.mm and menu.mm)
+static bool json_find_bool(const std::string &j, const char *key, bool def) {
+    std::string pat = std::string("\"") + key + "\":";
+    size_t p = j.find(pat);
+    if (p == std::string::npos) return def;
+    p += pat.size();
+    return j.compare(p, 4, "true") == 0;
+}
+
+static long long json_find_int(const std::string &j, const char *key, long long def) {
+    std::string pat = std::string("\"") + key + "\":";
+    size_t p = j.find(pat);
+    if (p == std::string::npos) return def;
+    return strtoll(j.c_str() + p + pat.size(), NULL, 10);
+}
+
+static std::string json_find_str(const std::string &j, const char *key) {
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = j.find(pat);
+    if (p == std::string::npos) return "";
+    p += pat.size();
+    std::string out;
+    while (p < j.size() && j[p] != '"') {
+        if (j[p] == '\\' && p + 1 < j.size()) p++;
+        out.push_back(j[p++]);
+    }
+    return out;
+}
+
+bool launcher_dual_screen_row(void) {
+    static const char *const ds_names[] = {"Automatic (when secondary display attached)", "On", "Off"};
+    int di = g_settings.dual_screen < 0 ? 0 : g_settings.dual_screen ? 1 : 2;
+    if (!opt_choice("Dual-screen companion (AYN Thor)", &di, ds_names, 3, 0,
+                    "Shows the Sheikah Slate telemetry, compass, active rune, equipped gear, and quick toggles "
+                    "on a secondary display (such as the AYN Thor's bottom screen) without stealing gamepad focus."))
+        return false;
+    g_settings.dual_screen = di == 0 ? -1 : di == 1 ? 1 : 0;
+    android_call_int("setDualScreenMode", g_settings.dual_screen);
+    return true;
+}
+
+void launcher_lan_sync_ui(bool in_game) {
+    opt_section("Wi-Fi Cross-Save Sync");
+    static std::string state;
+    static Uint64 last_poll_ms;
+    Uint64 now = SDL_GetTicks();
+    if (state.empty() || now - last_poll_ms >= 500) {
+        last_poll_ms = now;
+        state = android_call_ret_str("lanSyncStateJson");
+    }
+    bool enabled = json_find_bool(state, "enabled", false);
+    bool require_pin = json_find_bool(state, "requirePin", true);
+    bool busy = json_find_bool(state, "busy", false);
+    std::string local_ip = json_find_str(state, "localIp");
+    long long port = json_find_int(state, "port", 18883);
+    std::string pin = json_find_str(state, "pin");
+    std::string status = json_find_str(state, "status");
+    std::string last_peer = json_find_str(state, "lastPeer");
+    long long local_slots = json_find_int(state, "localSlots", 0);
+
+    bool en_ui = enabled;
+    if (opt_toggle("Share & discover on Wi-Fi", &en_ui, false,
+                   "Sync saves directly over local Wi-Fi between your AYN Thor and Galaxy S23 Ultra (no cloud or PC needed). "
+                   "Pulls automatically keep the last 3 backups of your local saves.")) {
+        android_call_bool("lanSyncSetEnabled", en_ui);
+        last_poll_ms = 0;
+    }
+
+    char dev_info[192];
+    snprintf(dev_info, sizeof dev_info, "%s:%lld  ·  PIN %s  ·  %lld slot(s)",
+             local_ip.empty() ? "offline" : local_ip.c_str(), port, pin.empty() ? "----" : pin.c_str(), local_slots);
+    opt_info("This device", dev_info,
+             in_game ? "After pulling saves in-game, load your save or return to the start screen to apply them." : NULL);
+
+    static char pin_buf[16];
+    static bool pin_init;
+    if (!pin_init && !pin.empty()) {
+        snprintf(pin_buf, sizeof pin_buf, "%s", pin.c_str());
+        pin_init = true;
+    }
+    bool req_ui = require_pin;
+    if (opt_toggle("Require PIN for peers", &req_ui, true,
+                   "When on, another device must enter this 4-digit PIN before pulling or pushing saves.")) {
+        android_call_str_bool("lanSyncSetPin", pin_buf, req_ui);
+        last_poll_ms = 0;
+    }
+    if (req_ui && opt_text("Local sync PIN", pin_buf, sizeof pin_buf, "4 digits",
+                           "4-digit PIN shown to the other device.", OPT_TEXT_NUMBER)) {
+        android_call_str_bool("lanSyncSetPin", pin_buf, req_ui);
+        last_poll_ms = 0;
+    }
+
+    static char manual_ip[64];
+    static char remote_pin[16];
+    static bool ip_init;
+    if (!ip_init && !last_peer.empty()) {
+        snprintf(manual_ip, sizeof manual_ip, "%s", last_peer.c_str());
+        ip_init = true;
+    }
+    opt_text("Peer IP (manual fallback)", manual_ip, sizeof manual_ip, "e.g. 192.168.1.50",
+             "IP (or IP:18883) of your AYN Thor or Galaxy S23 Ultra if router isolation hides Wi-Fi discovery.");
+    opt_text("Peer PIN", remote_pin, sizeof remote_pin, "4 digits",
+             "Leave empty if the peer turned Require PIN off.", OPT_TEXT_NUMBER);
+
+    if (busy) opt_disable_next();
+    if (opt_button("Pull saves from Peer IP", "Downloads the peer's saves and backs up your current saves first.", "Pull")) {
+        android_call_str2("lanSyncPull", manual_ip, remote_pin);
+        last_poll_ms = 0;
+    }
+    if (busy) opt_disable_next();
+    if (opt_button("Push saves to Peer IP", "Sends this device's saves to the peer.", "Push")) {
+        android_call_str2("lanSyncPush", manual_ip, remote_pin);
+        last_poll_ms = 0;
+    }
+
+    size_t arr_pos = state.find("\"peers\":[");
+    if (arr_pos != std::string::npos) {
+        size_t p = arr_pos + 9;
+        int idx = 0;
+        while (p < state.size() && state[p] != ']') {
+            size_t obj_start = state.find('{', p);
+            if (obj_start == std::string::npos) break;
+            size_t obj_end = state.find('}', obj_start);
+            if (obj_end == std::string::npos) break;
+            std::string obj = state.substr(obj_start, obj_end - obj_start + 1);
+            p = obj_end + 1;
+            std::string pname = json_find_str(obj, "name");
+            std::string pip = json_find_str(obj, "ip");
+            long long pport = json_find_int(obj, "port", 18883);
+            long long pver = json_find_int(obj, "ver", 190);
+            long long pslots = json_find_int(obj, "slots", 0);
+            bool same = json_find_bool(obj, "sameHash", false);
+            if (pip.empty()) continue;
+            char host[80], label[128], desc[192];
+            snprintf(host, sizeof host, "%s:%lld", pip.c_str(), pport);
+            snprintf(label, sizeof label, "Nearby: %s (%s)", pname.c_str(), pip.c_str());
+            snprintf(desc, sizeof desc, "Game v%lld  ·  %lld save slot(s)%s", pver, pslots, same ? "  ·  In sync" : "");
+            ImGui::PushID(idx++);
+            if (busy) opt_disable_next();
+            if (opt_button(label, desc, "Pull")) {
+                snprintf(manual_ip, sizeof manual_ip, "%s", host);
+                android_call_str2("lanSyncPull", host, remote_pin);
+                last_poll_ms = 0;
+            }
+            if (busy) opt_disable_next();
+            if (opt_button("Send to this device", host, "Push")) {
+                snprintf(manual_ip, sizeof manual_ip, "%s", host);
+                android_call_str2("lanSyncPush", host, remote_pin);
+                last_poll_ms = 0;
+            }
+            ImGui::PopID();
+        }
+    }
+    opt_group_end();
+    if (!status.empty()) ui::notice(status.c_str(), status.find("failed") != std::string::npos);
+}
+#endif
+
 static SDL_Window *g_launcher_win;
 static bool g_files_deleted;  // set here: the start screen goes back to setting the game files up
 static bool g_open_files;     // Settings > Prelaunch: the Game Files page (versions, setup) instead
@@ -1936,6 +2171,28 @@ static void prelaunch_tab(float sc) {
         if (opt_button("Choose driver", "The game runs on the system's driver, lighting included. On Adreno GPUs, Mesa's Turnip "
                        "driver runs it faster: choose a Turnip driver package (.zip, as for adrenotools).", "Choose"))
             android_call("pickDriver");
+        {
+            static std::string bundled_raw;
+            static bool bundled_read;
+            if (!bundled_read) bundled_read = true, bundled_raw = android_call_ret_str("bundledDriversList");
+            std::string cur_mode = android_call_ret_str("currentDriverMode");
+            size_t pos = 0;
+            while (pos < bundled_raw.size()) {
+                size_t nl = bundled_raw.find('\n', pos);
+                std::string fname = nl == std::string::npos ? bundled_raw.substr(pos) : bundled_raw.substr(pos, nl - pos);
+                pos = nl == std::string::npos ? bundled_raw.size() : nl + 1;
+                if (fname.empty()) continue;
+                std::string label = std::string("Bundled: ") + fname;
+                bool active = cur_mode == (std::string("bundled:") + fname) ||
+                              (cur_mode == "auto" && fname == "Turnip_v27.0.0-R3.zip" && d && *d);
+                if (opt_button(label.c_str(),
+                               fname == "Turnip_v27.0.0-R3.zip"
+                                   ? "Bundled Mesa Turnip v27.0.0-R3 (auto-selected on Adreno 740: AYN Thor & Galaxy S23 Ultra)."
+                                   : "Bundled Mesa Turnip v26.3.0-R6 (One UI A740 stable fallback).",
+                               active ? "Active" : "Use"))
+                    android_call_str("useBundledDriver", fname.c_str());
+            }
+        }
         if (d && *d && opt_button("Use the system driver", NULL, "Use"))  // (a custom driver in use: back to the system's)
             android_call("useSystemDriver");
         opt_group_end();
@@ -1995,10 +2252,10 @@ static void prelaunch_tab(float sc) {
         if (!vk_heap_file_possible())
             file_d += std::string("\n\n") + tr("This driver can't export its memory: the option does nothing here.");
         changed |= opt_toggle("Game memory through a shared file (experimental)", &g_settings.heap_file, false, file_d.c_str());
-        changed |= tri("Draw-target reads in place", &g_settings.inplace_reads, a8 || vk_driver_is_mali(),  // (Mali: #549)
+        changed |= tri("Draw-target reads in place", &g_settings.inplace_reads, vk_inplace_reads_auto(),
                        "On: decals and effects read the image they draw on as it is, the fastest way. Off: a copy "
-                       "of it each time, slower (fewer fps) but by the Vulkan rules. Automatic: on for Adreno 8xx "
-                       "and Mali GPUs, off for the others. Applies when the game starts.");
+                       "of it each time, slower (fewer fps) but by the Vulkan rules. Automatic: on for Adreno 8xx, "
+                       "Adreno 740 with Turnip 26.3+, and Mali GPUs; off for the others. Applies when the game starts.");
         changed |= tri("Turnip low-resolution Z (LRZ)", &g_settings.turnip_lrz, a8,
                        "Turnip's early depth test, a little faster. Off can fix missing or broken drawing on "
                        "some Adreno GPUs. Automatic: on for Adreno 8xx GPUs, off for the others. Applies when "
@@ -2039,6 +2296,7 @@ static void prelaunch_tab(float sc) {
                             "Advanced: switches the Vulkan driver reads when it starts, as NAME=value, separated by "
                             "spaces. Leave it empty unless a guide for your phone tells you which ones. Applies when "
                             "BOTWRecompAndroid restarts.");
+        changed |= launcher_dual_screen_row();
         opt_group_end();
         bool lrz_now = g_settings.turnip_lrz < 0 ? a8 : g_settings.turnip_lrz != 0;
         bool dr_now = vk_dyn_render_supported() && (g_settings.dyn_render < 0 ? vk_dyn_render_auto() : g_settings.dyn_render != 0);
@@ -2158,6 +2416,7 @@ static void prelaunch_tab(float sc) {
         opt_group_end();
         if (!msg.empty()) ui::notice(msg.c_str(), failed);
     }
+    launcher_lan_sync_ui(false);
     opt_section("DLC");
     {
         pthread_mutex_lock(&g_lock);

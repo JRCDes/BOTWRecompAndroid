@@ -2201,6 +2201,28 @@ static int adreno_number(const char *name) {
     while (*a && (*a < '0' || *a > '9')) a++;
     return atoi(a);
 }
+bool vk_device_is_adreno_740(void) { return adreno_number(g_vk.props.deviceName) == 740; }
+bool vk_turnip_mesa_at_least(int want_major, int want_minor) {
+    if (!g_vk.phys) return false;
+    VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+    vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+    if (d.driverID != VK_DRIVER_ID_MESA_TURNIP) return false;
+    const char *m = strstr(d.driverInfo, "Mesa ");
+    if (!m) return false;
+    int major = 0, minor = 0;
+    if (sscanf(m + 5, "%d.%d", &major, &minor) != 2) return false;
+    return major > want_major || (major == want_major && minor >= want_minor);
+}
+bool vk_inplace_reads_auto(void) {
+    extern bool vk_driver_is_turnip(void);
+    extern bool vk_driver_is_mali(void);
+    if (vk_driver_is_mali()) return true;
+    if (!vk_driver_is_turnip()) return false;
+    if (vk_adreno_8xx(g_vk.props.deviceName)) return true;
+    // Adreno 740 on modern Mesa Turnip (26.3+ / 27.0+) draws decals cleanly in-place without #129 stripes.
+    return vk_device_is_adreno_740() && vk_turnip_mesa_at_least(26, 3);
+}
 bool vk_turnip_heap_ram_off(void) {  // (also the start screen's note under the setting)
     int n = adreno_number(g_vk.props.deviceName);
     if (n < 600 || n >= 700) return false;
@@ -2252,6 +2274,10 @@ void ui_window_init(void) {
 #endif
     settings_load();
 #ifdef __ANDROID__
+    {   // Sync saved dual-screen preference with ThorPresentation before creating the game window.
+        extern void plat_set_dual_screen_mode(int mode);
+        plat_set_dual_screen_mode(g_settings.dual_screen);
+    }
     {   // Driver compatibility (the start screen's Settings > Prelaunch): applied before the driver loads
         extern void android_log_file(bool on);
         android_log_file(g_settings.log_file);
@@ -2283,12 +2309,13 @@ void ui_window_init(void) {
             }
             if (!model[0]) snprintf(model, sizeof model, "%s", g_settings.gpu_model);
         }
-        // The Adreno 740 on One UI 9 uses the newer Qualcomm UBWC flag layout when Android composites
-        // the game with another layer. Match that layout in Turnip before creating the Vulkan device.
+        // Adreno 740 on One UI 7+ (70000+, including One UI 7/8/9 on Galaxy S23 Ultra) uses the newer Qualcomm UBWC
+        // flag layout when Android composites the game with another layer. Match that layout in Turnip before
+        // creating the Vulkan device.
         const char *custom_driver = getenv("LARECOMP_VK_DRIVER");
         char one_ui[PROP_VALUE_MAX];
         if (custom_driver && *custom_driver && !getenv("FD_DEV_FEATURES") && adreno_number(model) == 740 &&
-            __system_property_get("ro.build.version.oneui", one_ui) > 0 && atoi(one_ui) >= 90000) {
+            __system_property_get("ro.build.version.oneui", one_ui) > 0 && atoi(one_ui) >= 70000) {
             if (!setenv("FD_DEV_FEATURES", "enable_tp_ubwc_flag_hint=1", 0))
                 LOG("[vk] Adreno 740 on One UI %s: enabling the Turnip UBWC flag hint for Android overlays\n", one_ui);
         }

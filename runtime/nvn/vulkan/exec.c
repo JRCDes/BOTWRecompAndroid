@@ -5019,13 +5019,12 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                     bool fb_copy = getenv("LARECOMP_FEEDBACK_COPY") != NULL;
                     const char *why = fb_copy ? "LARECOMP_FEEDBACK_COPY" : fi ? "LARECOMP_FEEDBACK_INPLACE" : "automatic";
 #ifdef __ANDROID__
-                    extern bool vk_driver_is_turnip(void);
                     extern bool vk_driver_is_mali(void);
-                    extern bool vk_turnip_path_on(int setting);
+                    extern bool vk_inplace_reads_auto(void);
                     int ir_set = g_settings.inplace_reads;
                     if (!fi) {
-                        bool mali_on = vk_driver_is_mali() && ir_set != 0;  // (Automatic or On: #549)
-                        inplace = (vk_driver_is_turnip() && vk_turnip_path_on(ir_set)) || mali_on;
+                        if (ir_set < 0) inplace = vk_inplace_reads_auto();
+                        else inplace = ir_set != 0 && (vk_driver_is_turnip() || vk_driver_is_mali());
                         if (!fb_copy)
                             why = ir_set < 0 ? "automatic" : "settings";
                     }
@@ -5843,7 +5842,14 @@ static bool cbwin_wanted(void) {
     }
     bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
     bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
-    bool on = cur >= 0 ? (cur && (gp || gc)) : (!gp && gc && vk_driver_is_mali());
+#ifdef __ANDROID__
+    extern bool vk_device_is_adreno_740(void);
+    bool auto_cbwin = (!gp && gc && vk_driver_is_mali()) ||
+                      (vk_driver_is_turnip() && vk_device_is_adreno_740() && (gp || gc));
+#else
+    bool auto_cbwin = false;
+#endif
+    bool on = cur >= 0 ? (cur && (gp || gc)) : auto_cbwin;
     if (on) atomic_store_explicit(&cbwin_retire_armed, true, memory_order_release);
     return on;
 }
