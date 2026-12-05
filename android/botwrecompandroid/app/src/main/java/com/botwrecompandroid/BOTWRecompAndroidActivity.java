@@ -1558,6 +1558,39 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         }
     }
 
+    public static void requestHighRefreshRate(boolean high) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            try {
+                android.view.Window w = a.getWindow();
+                android.view.Display d = a.getDisplay();
+                if (w == null || d == null) return;
+                int modeId = 0;
+                if (high) {
+                    android.view.Display.Mode cur = d.getMode();
+                    android.view.Display.Mode best = cur;
+                    for (android.view.Display.Mode m : d.getSupportedModes()) {
+                        if (m.getPhysicalWidth() == cur.getPhysicalWidth() &&
+                                m.getPhysicalHeight() == cur.getPhysicalHeight() &&
+                                m.getRefreshRate() > best.getRefreshRate()) {
+                            best = m;
+                        }
+                    }
+                    if (best.getRefreshRate() > 65f) modeId = best.getModeId();
+                }
+                android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                if (lp.preferredDisplayModeId != modeId) {
+                    lp.preferredDisplayModeId = modeId;
+                    w.setAttributes(lp);
+                    Log.i(TAG, "preferredDisplayModeId -> " + modeId + " (high=" + high + ")");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "requestHighRefreshRate: " + t);
+            }
+        });
+    }
+
     // Controls > Search for controller (ui/launcher.mm): the gamepads and joysticks Android itself lists, one per line as
     // "name<TAB>vendor:product (hex)<TAB>number of axes", so the app can tell "Android doesn't see one" from "Android
     // sees it and SDL doesn't". Also asks SDL's Java side to look at the devices again (a pad that came up after the
@@ -1867,7 +1900,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         if (custom != null) return custom;
         if ("auto".equals(mode)) {
             int adreno = readAdrenoNumber();
-            if (adreno >= 600 && adreno < 900) {
+            if (adreno >= 600 && adreno < 800) {
+                File b = bundledDriver("Turnip_v26.3.0-R6-Oneui.zip");
+                if (b != null) return b;
+                b = bundledDriver("Turnip_v27.0.0-R3.zip");
+                if (b != null) return b;
+            } else if (adreno >= 800 && adreno < 900) {
                 File b = bundledDriver("Turnip_v27.0.0-R3.zip");
                 if (b != null) return b;
             }

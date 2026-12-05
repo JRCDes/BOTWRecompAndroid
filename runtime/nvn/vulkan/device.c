@@ -1252,16 +1252,23 @@ static void android_create_surface(struct ANativeWindow *aw) {
 // its 120 Hz when asked for 45 fps content (2026-11-03): the screen's own rate decides, read once a second.
 static int between_for(float hz) { return hz > 110 ? 40 : hz > 80 ? 45 : hz > 50 ? 30 : 45; }
 
+static int vk_between_target(void);
+
 int vk_between_fps(void) {
     static int fps = 45;
     static uint64_t next;
     uint64_t now = SDL_GetTicksNS();
     if (now >= next) {
         next = now + 1000000000ull;
+        extern float plat_max_refresh_hz(void);
         const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-        float hz = m ? m->refresh_rate : 0;
+        float cur_hz = m ? m->refresh_rate : 0;
+        float max_hz = plat_max_refresh_hz();
+        // On LTPO panels (e.g. Samsung One UI), the current refresh rate can idle at 60 Hz until the app paces
+        // above 30 fps; when the display supports >80 Hz and high refresh is requested, use the panel's target rate.
+        float hz = max_hz > 80.0f ? max_hz : cur_hz;
         int f = between_for(hz);
-        if (f != fps) LOG("[vk] Frame rate 40 / 45: %d fps on a %.0f Hz screen\n", f, hz);
+        if (f != fps) LOG("[vk] Frame rate 40 / 45: %d fps (cur %.0f Hz, max %.0f Hz)\n", f, cur_hz, max_hz);
         fps = f;
     }
     return fps;
@@ -1294,7 +1301,9 @@ double vk_display_hz(void) {
 static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
-    float want = fps_mode_now() == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
+    static int asked_high = -1;
+    int mode_now = fps_mode_now();
+    float want = mode_now == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
     bool fg = false;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
@@ -1303,11 +1312,17 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         extern int vk_fg_status(const char **why);
         int st = vk_fg_status(NULL);  // (1 generating, 2 waiting, 3 no room; 0 off, -1 unavailable)
         if (st > 0) {
-            int m = fps_mode_now();
+            int m = mode_now;
             int base = m == 1 ? 30 : m == 3 ? 20 : m == 4 ? vk_between_fps() : 60;
             int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
             want = (float)(base * mult), fg = true;
         }
+    }
+    int want_high = (mode_now == 4 || mode_now == 2 || mode_now == 0 || fg) ? 1 : 0;
+    if (want_high != asked_high) {
+        extern void plat_request_high_refresh(bool high);
+        plat_request_high_refresh(want_high != 0);
+        asked_high = want_high;
     }
     if (aw == asked_aw && want == asked) return;
     // (libnativewindow's, looked up, not linked. Android 12+: with the change strategy ALWAYS - the plain call changes

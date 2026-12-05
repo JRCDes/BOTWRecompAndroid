@@ -2184,11 +2184,11 @@ static void prelaunch_tab(float sc) {
                 if (fname.empty()) continue;
                 std::string label = std::string("Bundled: ") + fname;
                 bool active = cur_mode == (std::string("bundled:") + fname) ||
-                              (cur_mode == "auto" && fname == "Turnip_v27.0.0-R3.zip" && d && *d);
+                              (cur_mode == "auto" && fname == "Turnip_v26.3.0-R6-Oneui.zip" && d && *d);
                 if (opt_button(label.c_str(),
-                               fname == "Turnip_v27.0.0-R3.zip"
-                                   ? "Bundled Mesa Turnip v27.0.0-R3 (auto-selected on Adreno 740: AYN Thor & Galaxy S23 Ultra)."
-                                   : "Bundled Mesa Turnip v26.3.0-R6 (One UI A740 stable fallback).",
+                               fname == "Turnip_v26.3.0-R6-Oneui.zip"
+                                   ? "Bundled Mesa Turnip v26.3.0-R6 OneUI (auto-selected on Adreno 740: AYN Thor & Galaxy S23 Ultra)."
+                                   : "Bundled Mesa Turnip v27.0.0-R3 (newer Mesa 27 build; Adreno 8xx / experimental on 7xx).",
                                active ? "Active" : "Use"))
                     android_call_str("useBundledDriver", fname.c_str());
             }

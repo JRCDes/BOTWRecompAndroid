@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'gemini/*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -45,6 +45,36 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('android/botwrecompandroid/gradle/wrapper/gradle-wrapper.properties', 'android/botwrecompandroid/**/*.gradle.kts') }}
           restore-keys: gradle-${{ runner.os }}-
+
+      - name: Cache CI debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p ~/.botwrecompandroid
+            echo "$KEYSTORE_B64" | base64 --decode > ~/.botwrecompandroid/release.jks
+            cat > ~/.botwrecompandroid/keystore.properties <<EOF
+          storeFile=$HOME/.botwrecompandroid/release.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+          elif [ ! -f ~/.android/debug.keystore ]; then
+            mkdir -p ~/.android
+            keytool -genkeypair -v -keystore ~/.android/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Cache Android native dependencies
         uses: actions/cache@v4
