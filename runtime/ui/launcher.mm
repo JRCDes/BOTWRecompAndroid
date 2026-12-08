@@ -52,6 +52,7 @@ extern "C" {
 #include "gamebuild.h"
 #include "gamelib.h"
 #include "romfs_build.h"
+#include "switch_pkg.h"
 #include "settings.h"
 #include "input_bind.h"
 int game_version_of_build(const uint8_t id[8]);  // runtime/loader.c: 100, 160, 182; 0 another one
@@ -366,8 +367,8 @@ static void set_failure(int k) {
                                        "The game code didn't build"};
     static const char *const hint[] = {
         "",
-        "Choose the folder that holds the game files.",
-        "Choose the folder that holds the game files.",
+        "Select a folder with extracted exefs/romfs, or import prod.keys below to extract .nsp / .xci directly.",
+        "Select a folder with extracted exefs/romfs, or import prod.keys below to extract .nsp / .xci directly.",
         "Make sure there's about 30 GB free and try again.",
         "BOTWRecompAndroid runs versions 1.0.0, 1.6.0, 1.8.2 and 1.9.0 of the game.",
         "Some files are missing. Choose the folder again; if it happens again, dump the game again.",
@@ -504,7 +505,8 @@ static void *extract_thread(void *) {
     if (g_android_imported.exchange(false)) {  // (the activity copied exefs/ and built romfs.bin: below) the code -
         // unless the picked folder brought it built already for this app (its id: runtime/gamelib.c)
         if (gamelib_present(dest.c_str())) fprintf(stderr, "[launcher] game code from the picked folder\n");
-        else if (!build_game_code(dest)) goto done;
+        else if (!build_game_code(dest)) { android_call("buildServiceStop"); goto done; }
+        android_call("buildServiceStop");
         goto check;
     }
 #endif
@@ -1180,24 +1182,31 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroi
     return env->NewStringUTF(why[0] ? why : "Could not build the DLC's data image. Check free storage and try again.");
 }
 
+static void dlc_done_set(int result, const std::string &d) {
+    char msg[600];
+    switch (result) {
+    case 0: snprintf(msg, sizeof msg, "%s", tr("DLC installed. Start the game: the title shows Master Mode.")); break;
+    case 2: msg[0] = 0; break;
+    case 3:
+        if (!d.empty()) snprintf(msg, sizeof msg, "%s", d.c_str());
+        else snprintf(msg, sizeof msg, "%s", tr("No DLC there: choose the folder with the DLC's romfs (System/AocVersion.txt and Pack)."));
+        break;
+    case 5: snprintf(msg, sizeof msg, "%s", tr("That's only the Champions' Ballad's unlock: choose the larger pack (01007EF00011F001), "
+                                               "which holds both DLCs.")); break;
+    default: snprintf(msg, sizeof msg, tr("That didn't work: %s"), d.c_str()); break;
+    }
+    fprintf(stderr, "[launcher] DLC setup: %d %s\n", result, d.c_str());
+    pthread_mutex_lock(&g_lock);
+    g_dlc_msg = msg, g_dlc_failed = result >= 3, g_dlc_busy = false;
+    pthread_mutex_unlock(&g_lock);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeDlcDone(JNIEnv *env, jclass,
                                                                                                    jint result, jstring detail) {
     const char *t = env->GetStringUTFChars(detail, NULL);
     std::string d = t ? t : "";
     if (t) env->ReleaseStringUTFChars(detail, t);
-    char msg[600];
-    switch (result) {
-    case 0: snprintf(msg, sizeof msg, "%s", tr("DLC installed. Start the game: the title shows Master Mode.")); break;
-    case 2: msg[0] = 0; break;
-    case 3: snprintf(msg, sizeof msg, "%s", tr("No DLC there: choose the folder with the DLC's romfs (System/AocVersion.txt and Pack).")); break;
-    case 5: snprintf(msg, sizeof msg, "%s", tr("That's only the Champions' Ballad's unlock: choose the larger pack (01007EF00011F001), "
-                                               "which holds both DLCs.")); break;
-    default: snprintf(msg, sizeof msg, tr("That didn't work: %s"), d.c_str()); break;
-    }
-    fprintf(stderr, "[launcher] DLC setup: %d %s\n", (int)result, d.c_str());
-    pthread_mutex_lock(&g_lock);
-    g_dlc_msg = msg, g_dlc_failed = result >= 3, g_dlc_busy = false;
-    pthread_mutex_unlock(&g_lock);
+    dlc_done_set((int)result, d);
 }
 
 static void remove_tree(const std::string &p) {
@@ -1258,6 +1267,163 @@ static void android_prune_loose(void) {  // (start screen, game files ready)
     if (stat((g_root + "/romfs.bin").c_str(), &st) != 0 || st.st_size < (1ll << 30)) return;
     pthread_t t;
     if (pthread_create(&t, NULL, prune_thread, NULL) == 0) pthread_detach(t);
+}
+
+static std::string g_keys_msg, g_pkg_base_name, g_pkg_upd_name;
+static bool g_keys_failed;
+
+static void pkg_status_cb(const char *msg) {
+    if (msg && *msg) set_job(msg);
+}
+
+static bool pkg_prepare_dest_cb(void *, int version, char *out_dest, size_t out_cap, char *why, size_t why_size) {
+    char vr[1024] = "";
+    bool own = rt_version_root(version, vr, sizeof vr);
+    std::string dest = own ? std::string(vr) + "/extracted" : g_root;
+    if (dest.empty()) {
+        snprintf(why, why_size, "No app storage folder");
+        return false;
+    }
+    pthread_mutex_lock(&g_lock);
+    g_dest = dest;
+    if (!g_pkg_base_name.empty()) g_src = g_pkg_base_name;
+    pthread_mutex_unlock(&g_lock);
+    rt_remove_game_files_for_setup(dest.c_str());
+    if (own) mkdir(vr, 0755);
+    mkdir(dest.c_str(), 0755);
+    snprintf(out_dest, out_cap, "%s", dest.c_str());
+    g_done = 0;
+    g_total = 0;
+    g_phase_base = 0;
+    g_build_frac = -1;
+    g_copy_skipped = false;
+    return true;
+}
+
+static void dlc_pkg_status_cb(const char *) {}
+static void dlc_pkg_progress_cb(uint64_t done, uint64_t total) { dlc_progress(done, total); }
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeKeysStatus(JNIEnv *env, jclass) {
+    char s[8];
+    snprintf(s, sizeof s, "%d|%d", switch_have_prod_keys() ? 1 : 0, switch_have_title_keys() ? 1 : 0);
+    return env->NewStringUTF(s);
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeInstallKeys(
+        JNIEnv *env, jclass, jint fd, jstring name) {
+    const char *n = name ? env->GetStringUTFChars(name, NULL) : NULL;
+    bool is_title = false;
+    char why[256] = "";
+    bool ok = switch_install_keys_fd((int)fd, n ? n : "", &is_title, why, sizeof why);
+    if (n) env->ReleaseStringUTFChars(name, n);
+    return ok ? NULL : env->NewStringUTF(why[0] ? why : "Invalid key file");
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeKeysPicked(
+        JNIEnv *env, jclass, jboolean ok, jstring detail) {
+    const char *d = detail ? env->GetStringUTFChars(detail, NULL) : NULL;
+    std::string err = d ? d : "";
+    if (d) env->ReleaseStringUTFChars(detail, d);
+    pthread_mutex_lock(&g_lock);
+    if (ok) {
+        g_keys_failed = false;
+        g_keys_msg = switch_have_title_keys()
+                ? tr("Switch prod.keys and title.keys imported.")
+                : tr("Switch prod.keys imported.");
+    } else if (!err.empty()) {
+        g_keys_failed = true;
+        g_keys_msg = err;
+    } else {
+        g_keys_msg.clear();
+        g_keys_failed = false;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativePkgPicked(
+        JNIEnv *env, jclass, jint kind, jstring name) {
+    const char *n = name ? env->GetStringUTFChars(name, NULL) : NULL;
+    std::string s = n ? n : "";
+    if (n) env->ReleaseStringUTFChars(name, n);
+    pthread_mutex_lock(&g_lock);
+    if (kind == 0) g_pkg_base_name = s;
+    else if (kind == 1) g_pkg_upd_name = s;
+    pthread_mutex_unlock(&g_lock);
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeImportPackages(
+        JNIEnv *env, jobject, jintArray fds_arr, jobjectArray names_arr) {
+    int n = env->GetArrayLength(fds_arr);
+    if (n <= 0 || env->GetArrayLength(names_arr) != n) return 2;
+    std::vector<jint> jfds(n);
+    std::vector<int> fds(n);
+    std::vector<std::string> keep_names(n);
+    std::vector<const char *> cnames(n);
+    env->GetIntArrayRegion(fds_arr, 0, n, jfds.data());
+    for (int i = 0; i < n; i++) {
+        fds[i] = (int)jfds[i];
+        jstring s = (jstring)env->GetObjectArrayElement(names_arr, i);
+        const char *c = s ? env->GetStringUTFChars(s, NULL) : NULL;
+        keep_names[i] = c ? c : "";
+        if (c) env->ReleaseStringUTFChars(s, c);
+        if (s) env->DeleteLocalRef(s);
+        cnames[i] = keep_names[i].c_str();
+    }
+    char v100[1024] = "";
+    if (!rt_version_root(100, v100, sizeof v100)) return 5;
+    std::string work = std::string(v100) + "/.switch_work";
+    char why[512] = "", dest[1024] = "";
+    int ver = 0;
+    bool ok = switch_extract_game_fds(fds.data(), cnames.data(), n, work.c_str(), keep_loose,
+                                      pkg_prepare_dest_cb, NULL, pkg_status_cb, setup_progress,
+                                      &ver, dest, sizeof dest, why, sizeof why);
+    if (ok) return 0;
+    pthread_mutex_lock(&g_lock);
+    g_fail_detail = why;
+    pthread_mutex_unlock(&g_lock);
+    return 5;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeInstallDlcPackages(
+        JNIEnv *env, jobject, jintArray fds_arr, jobjectArray names_arr) {
+    int n = env->GetArrayLength(fds_arr);
+    if (n <= 0 || env->GetArrayLength(names_arr) != n) {
+        dlc_done_set(SWITCH_DLC_NONE, "");
+        return SWITCH_DLC_NONE;
+    }
+    std::vector<jint> jfds(n);
+    std::vector<int> fds(n);
+    std::vector<std::string> keep_names(n);
+    std::vector<const char *> cnames(n);
+    env->GetIntArrayRegion(fds_arr, 0, n, jfds.data());
+    for (int i = 0; i < n; i++) {
+        fds[i] = (int)jfds[i];
+        jstring s = (jstring)env->GetObjectArrayElement(names_arr, i);
+        const char *c = s ? env->GetStringUTFChars(s, NULL) : NULL;
+        keep_names[i] = c ? c : "";
+        if (c) env->ReleaseStringUTFChars(s, c);
+        if (s) env->DeleteLocalRef(s);
+        cnames[i] = keep_names[i].c_str();
+    }
+    char v100[1024] = "";
+    if (!rt_version_root(100, v100, sizeof v100)) {
+        dlc_done_set(SWITCH_DLC_FAILED, "No app data folder");
+        return SWITCH_DLC_FAILED;
+    }
+    pthread_mutex_lock(&g_lock);
+    g_dlc_busy = true;
+    g_dlc_msg.clear();
+    pthread_mutex_unlock(&g_lock);
+    g_dlc_frac = 0;
+    std::string work = std::string(v100) + "/.switch_dlc_work";
+    char why[512] = "";
+    int rc = switch_extract_dlc_fds(fds.data(), cnames.data(), n, work.c_str(), keep_loose,
+                                    dlc_pkg_status_cb, dlc_pkg_progress_cb, why, sizeof why);
+    g_dlc_frac = -1;
+    if (rc == SWITCH_DLC_NONE && !why[0])
+        snprintf(why, sizeof why, "No BOTW Expansion Pass DLC (01007EF00011F001) found in the selected package(s).");
+    dlc_done_set(rc, why);
+    return rc;
 }
 
 // 0 copied, 1 cancelled, 2 no game files found, 3 game packages instead of files, 4 another version, 5 copy failed,
@@ -2415,25 +2581,39 @@ static void prelaunch_tab(float sc) {
         }
         opt_group_end();
         if (!msg.empty()) ui::notice(msg.c_str(), failed);
+        if (!kmsg.empty()) ui::notice(kmsg.c_str(), kfail);
     }
     launcher_lan_sync_ui(false);
     opt_section("DLC");
     {
         pthread_mutex_lock(&g_lock);
-        std::string msg = g_dlc_msg;
-        bool failed = g_dlc_failed, dbusy = g_dlc_busy;
+        std::string msg = g_dlc_msg, kmsg = g_keys_msg;
+        bool failed = g_dlc_failed, dbusy = g_dlc_busy, kfail = g_keys_failed;
         pthread_mutex_unlock(&g_lock);
         bool have = fs_aoc_image() != NULL;
         char damaged_why[128];
         bool damaged = fs_aoc_damaged(damaged_why, sizeof damaged_why);  // (the game then runs without the DLC)
         opt_info("DLC", tr(have ? "Installed" : "Not installed"),
                  "The Expansion Pass - The Master Trials and The Champions' Ballad - for game versions "
-                 "1.6.0, 1.8.2 and 1.9.0. Choose the folder with your own DLC's extracted romfs: the "
-                 "larger pack (01007EF00011F001, 7,094 files, about 1.4 GB) holds both; the other "
-                 "one is only the Ballad's unlock and isn't needed. The DLC isn't included with "
-                 "BOTWRecompAndroid.");
+                 "1.6.0, 1.8.2 and 1.9.0. Select a Switch DLC package (.nsp / .xci, with prod.keys imported) or "
+                 "the extracted DLC romfs folder (01007EF00011F001). The DLC isn't included with BOTWRecompAndroid.");
+        if (!switch_have_prod_keys()) {
+            if (dbusy || g_busy) opt_disable_next();
+            if (opt_button("Import prod.keys", "Required to decrypt .nsp / .xci Switch packages.", "Import"))
+                android_call("pickSwitchKeys");
+        }
+        if (dbusy || g_busy || !switch_have_prod_keys()) opt_disable_next();
+        if (opt_button("Install DLC (.nsp / .xci)",
+                       switch_have_prod_keys() ? "Pick your BOTW DLC .nsp (01007EF00011F001) or .xci directly."
+                                               : "Import prod.keys first to install directly from .nsp / .xci.",
+                       "Select")) {
+            pthread_mutex_lock(&g_lock);
+            g_dlc_busy = true, g_dlc_msg.clear();
+            pthread_mutex_unlock(&g_lock);
+            android_call("pickDlcPackage");
+        }
         if (dbusy || g_busy) opt_disable_next();
-        if (opt_button(have ? "Install again" : "Install DLC", NULL, "Install")) {
+        if (opt_button(have ? "Install again (folder)" : "Install DLC (folder)", NULL, "Install")) {
             pthread_mutex_lock(&g_lock);
             g_dlc_busy = true, g_dlc_msg.clear();
             pthread_mutex_unlock(&g_lock);
@@ -2461,6 +2641,7 @@ static void prelaunch_tab(float sc) {
             ui::notice(line);
         }
         if (!msg.empty()) ui::notice(msg.c_str(), failed);
+        if (!kmsg.empty()) ui::notice(kmsg.c_str(), kfail);
     }
 #endif
     opt_section("Game font");
@@ -3465,6 +3646,44 @@ extern "C" void launcher_run(const char *root) {
 #ifdef __ANDROID__
                 if (opt_button("Game files folder", src_d.c_str(), src.empty() ? "Select" : "Change"))
                     android_call(g_settings.files_in_place ? "pickGameFolderInPlace" : "pickGameFolder");
+                {
+                    opt_section("Switch packages (.nsp / .xci)");
+                    bool has_prod = switch_have_prod_keys(), has_title = switch_have_title_keys();
+                    pthread_mutex_lock(&g_lock);
+                    std::string pbase = g_pkg_base_name, pupd = g_pkg_upd_name, kmsg = g_keys_msg;
+                    bool kfail = g_keys_failed;
+                    pthread_mutex_unlock(&g_lock);
+                    std::string kdesc = has_prod
+                            ? (has_title ? "prod.keys and title.keys imported." : "prod.keys imported (you can also import optional title.keys).")
+                            : "Select your Switch prod.keys (and optional title.keys) dumped from your console.";
+                    if (!kmsg.empty()) kdesc += "\n\n" + kmsg;
+                    if (busy) opt_disable_next();
+                    if (opt_button("Switch keys (prod.keys)", kdesc.c_str(), has_prod ? "Change" : "Import"))
+                        android_call("pickSwitchKeys");
+                    (void)kfail;
+                    std::string bdesc = "Select your BOTW base game .nsp or .xci file directly.";
+                    if (!pbase.empty()) bdesc += "\n\nChosen: " + pbase;
+                    if (busy) opt_disable_next();
+                    if (opt_button("Base game (.nsp / .xci)", bdesc.c_str(), pbase.empty() ? "Select" : "Change"))
+                        android_call("pickPackageBase");
+                    std::string udesc = "Optional: select an Update .nsp (1.6.0, 1.8.2, or 1.9.0) to patch the base game.";
+                    if (!pupd.empty()) udesc += "\n\nChosen: " + pupd;
+                    if (busy) opt_disable_next();
+                    if (opt_button("Update (.nsp, optional)", udesc.c_str(), pupd.empty() ? "Select" : "Change"))
+                        android_call("pickPackageUpdate");
+                    if (!pupd.empty()) {
+                        if (busy) opt_disable_next();
+                        if (opt_button("Clear update", "Extract base game alone without an update.", "Clear"))
+                            android_call("clearPackageUpdate");
+                    }
+                    bool can_pkg = !busy && has_prod && !pbase.empty();
+                    if (!can_pkg) opt_disable_next();
+                    if (opt_button("Extract & set up",
+                                   "Decrypts your .nsp/.xci directly into BOTWRecompAndroid and cleans up temporary files automatically.",
+                                   busy ? "Working..." : "Extract")) {
+                        android_call("startPackageImport");
+                    }
+                }
 #else
                 if (opt_button("Game files folder", src_d.c_str(), src.empty() ? "Select" : "Change"))
                     SDL_ShowOpenFolderDialog(picked, NULL, win, NULL, false);

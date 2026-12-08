@@ -88,10 +88,17 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeSaveDone(int result, String detail);
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
-            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e;
+            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_SWITCH_KEYS = 0x4c4f, REQ_PKG_BASE = 0x4c50,
+            REQ_PKG_UPDATE = 0x4c51, REQ_DLC_PKG = 0x4c52;
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
+    private static native String nativeKeysStatus();
+    private static native String nativeInstallKeys(int fd, String name);
+    private static native void nativeKeysPicked(boolean ok, String detail);
+    private static native void nativePkgPicked(int kind, String name);
+    private native int nativeImportPackages(int[] fds, String[] names);
+    private native int nativeInstallDlcPackages(int[] fds, String[] names);
     private static BOTWRecompAndroidActivity self;
     private WatchMapServer watchMap;
     private ThorPresentation thorPresentation;
@@ -557,6 +564,37 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (f == null) nativeLsfgImported(1, "");
             else new Thread(() -> importLsfgDll(f), "lsfg-dll").start();
+            return;
+        }
+        if (req == REQ_SWITCH_KEYS) {
+            List<Uri> picks = result == Activity.RESULT_OK ? collectPickedUris(data) : new ArrayList<>();
+            if (picks.isEmpty()) nativeKeysPicked(false, "");
+            else new Thread(() -> importSwitchKeys(picks), "keys-import").start();
+            return;
+        }
+        if (req == REQ_PKG_BASE || req == REQ_PKG_UPDATE) {
+            Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (f != null) {
+                try {
+                    getContentResolver().takePersistableUriPermission(f, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) { }
+                String name = displayName(f);
+                if (req == REQ_PKG_BASE) {
+                    pkgBaseUri = f;
+                    pkgBaseName = name;
+                    nativePkgPicked(0, name);
+                } else {
+                    pkgUpdateUri = f;
+                    pkgUpdateName = name;
+                    nativePkgPicked(1, name);
+                }
+            }
+            return;
+        }
+        if (req == REQ_DLC_PKG) {
+            List<Uri> picks = result == Activity.RESULT_OK ? collectPickedUris(data) : new ArrayList<>();
+            if (picks.isEmpty()) nativeDlcDone(DLC_CANCELLED, "");
+            else new Thread(() -> importDlcPackages(picks), "dlc-pkg").start();
             return;
         }
         if (req == REQ_LOG) {
@@ -1073,6 +1111,189 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // as the game's own romfs.bin is made (nativeBuildDlc), the movies loose beside it.
     private static final int DLC_INSTALLED = 0, DLC_CANCELLED = 2, DLC_NONE = 3, DLC_FAILED = 4, DLC_BALLAD_ONLY = 5;
 
+    private static volatile Uri pkgBaseUri, pkgUpdateUri;
+    private static volatile String pkgBaseName = "", pkgUpdateName = "";
+
+    private List<Uri> collectPickedUris(Intent data) {
+        List<Uri> out = new ArrayList<>();
+        if (data == null) return out;
+        if (data.getClipData() != null) {
+            android.content.ClipData cd = data.getClipData();
+            for (int i = 0; i < cd.getItemCount(); i++) {
+                Uri u = cd.getItemAt(i).getUri();
+                if (u != null) out.add(u);
+            }
+        } else if (data.getData() != null) {
+            out.add(data.getData());
+        }
+        return out;
+    }
+
+    private String displayName(Uri u) {
+        String name = u != null ? u.getLastPathSegment() : "";
+        if (u == null) return "";
+        try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getString(0);
+        } catch (Exception ignored) { }
+        return name != null ? name : "";
+    }
+
+    public static String switchKeysStatus() {
+        try { return nativeKeysStatus(); } catch (Throwable t) { return "0|0"; }
+    }
+
+    public static void pickSwitchKeys() {
+        self.runOnUiThread(() -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            i.setType("*/*");
+            try {
+                self.startActivityForResult(i, REQ_SWITCH_KEYS);
+            } catch (Exception e) {
+                Log.e(TAG, "keys picker", e);
+                nativeKeysPicked(false, e.toString());
+            }
+        });
+    }
+
+    public static void pickPackageBase() {
+        pickSingleOpenDoc(REQ_PKG_BASE);
+    }
+
+    public static void pickPackageUpdate() {
+        pickSingleOpenDoc(REQ_PKG_UPDATE);
+    }
+
+    public static void clearPackageUpdate() {
+        pkgUpdateUri = null;
+        pkgUpdateName = "";
+        nativePkgPicked(1, "");
+    }
+
+    public static void startPackageImport() {
+        Uri base = pkgBaseUri, upd = pkgUpdateUri;
+        String baseName = pkgBaseName, updName = pkgUpdateName;
+        if (base == null) {
+            nativeImportDetail("Select a Base game (.nsp or .xci) first.");
+            nativeImportDone(2);
+            return;
+        }
+        new Thread(() -> {
+            List<Uri> uris = new ArrayList<>();
+            List<String> names = new ArrayList<>();
+            uris.add(base);
+            names.add(baseName);
+            if (upd != null) {
+                uris.add(upd);
+                names.add(updName);
+            }
+            self.runPackageGameImport(uris, names);
+        }, "pkg-import").start();
+    }
+
+    public static void pickDlcPackage() {
+        self.runOnUiThread(() -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            i.setType("*/*");
+            try {
+                self.startActivityForResult(i, REQ_DLC_PKG);
+            } catch (Exception e) {
+                Log.e(TAG, "DLC package picker", e);
+                nativeDlcDone(DLC_FAILED, e.toString());
+            }
+        });
+    }
+
+    private static void pickSingleOpenDoc(int reqCode) {
+        self.runOnUiThread(() -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            try {
+                self.startActivityForResult(i, reqCode);
+            } catch (Exception e) {
+                Log.e(TAG, "doc picker", e);
+            }
+        });
+    }
+
+    private void importSwitchKeys(List<Uri> picks) {
+        int prodOk = 0, titleOk = 0;
+        String lastErr = "";
+        for (Uri u : picks) {
+            String name = displayName(u);
+            try (android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(u, "r")) {
+                if (pfd == null) { lastErr = "Could not open " + name; continue; }
+                String err = nativeInstallKeys(pfd.detachFd(), name);
+                if (err == null) {
+                    if (name.toLowerCase(java.util.Locale.ROOT).contains("title")) titleOk++;
+                    else prodOk++;
+                } else {
+                    lastErr = err;
+                }
+            } catch (Exception e) {
+                lastErr = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+        }
+        if (prodOk > 0 || titleOk > 0) {
+            nativeKeysPicked(true, "");
+        } else {
+            nativeKeysPicked(false, lastErr);
+        }
+    }
+
+    private int[] openUrisFds(List<Uri> uris) throws IOException {
+        int[] fds = new int[uris.size()];
+        for (int i = 0; i < uris.size(); i++) {
+            android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uris.get(i), "r");
+            if (pfd == null) {
+                for (int j = 0; j < i; j++) closeQuietly(fds[j]);
+                throw new IOException("Could not open selected package");
+            }
+            fds[i] = pfd.detachFd();
+        }
+        return fds;
+    }
+
+    private static void closeQuietly(int fd) {
+        try { android.os.ParcelFileDescriptor.adoptFd(fd).close(); } catch (Throwable ignored) { }
+    }
+
+    private void runPackageGameImport(List<Uri> uris, List<String> names) {
+        nativeImportLooking();
+        int rc = 5;
+        BuildService.start(self);
+        try {
+            int[] fds = openUrisFds(uris);
+            rc = nativeImportPackages(fds, names.toArray(new String[0]));
+            nativeImportDone(rc);
+        } catch (Exception e) {
+            Log.e(TAG, "package import", e);
+            nativeImportDetail(e.getMessage() != null ? e.getMessage() : e.toString());
+            nativeImportDone(5);
+        } finally {
+            if (rc != 0) BuildService.stop(self);
+        }
+    }
+
+    private void importDlcPackages(List<Uri> picks) {
+        List<String> names = new ArrayList<>();
+        for (Uri u : picks) names.add(displayName(u));
+        BuildService.start(self);
+        try {
+            int[] fds = openUrisFds(picks);
+            nativeInstallDlcPackages(fds, names.toArray(new String[0]));
+        } catch (Exception e) {
+            Log.e(TAG, "DLC package import", e);
+            nativeDlcDone(DLC_FAILED, e.getMessage() != null ? e.getMessage() : e.toString());
+        } finally {
+            BuildService.stop(self);
+        }
+    }
+
     public static void pickDlcFolder() {
         self.runOnUiThread(() -> {
             try {
@@ -1108,7 +1329,22 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             dlcBalladOnly = false;
             Doc d = findDlc(tree, treeRoot(tree), 0);
             if (d == null) {
-                nativeDlcDone(dlcBalladOnly ? DLC_BALLAD_ONLY : DLC_NONE, "");
+                // Also support a folder containing DLC .nsp / .xci / .nca packages when prod.keys is ready.
+                pkgDocs.clear();
+                pkgNames.clear();
+                collectPkgDocs(tree, treeRoot(tree), 0);
+                if (!pkgDocs.isEmpty() && switchKeysStatus().startsWith("1|")) {
+                    BuildService.start(self);
+                    try {
+                        int[] fds = openDocFds(tree, pkgDocs);
+                        nativeInstallDlcPackages(fds, pkgNames.toArray(new String[0]));
+                    } finally {
+                        BuildService.stop(self);
+                    }
+                    return;
+                }
+                nativeDlcDone(dlcBalladOnly ? DLC_BALLAD_ONLY : DLC_NONE,
+                        (!pkgDocs.isEmpty() ? "Import your prod.keys first to extract DLC packages (.nsp / .xci)." : ""));
                 return;
             }
             romfsTree = tree;
@@ -1177,11 +1413,33 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // place instead of ~41,000 (a phone's file provider choked on them), and the folder that holds it
     private Doc romfsImage, romfsImageDir;
     private boolean packages;
+    private final List<Doc> pkgDocs = new ArrayList<>();
+    private final List<String> pkgNames = new ArrayList<>();
     // A game code built already (botwgame.so with its .id, and .game: the game version it's for - a package made on a
     // PC from the same files), used instead of building it on the phone when it's for this version and this app
     private Doc preLib, preId, preGame;
 
     private int searched;  // (folders listed by find, since importGame began)
+
+    private static boolean isSwitchPkgName(String lowerName) {
+        return lowerName.endsWith(".nsp") || lowerName.endsWith(".xci") || lowerName.endsWith(".nca") ||
+               lowerName.endsWith(".tik") || lowerName.endsWith(".nsz") || lowerName.endsWith(".xcz");
+    }
+
+    private void collectPkgDocs(Uri tree, Doc dir, int depth) {
+        if (depth > 3) return;
+        for (Doc k : children(tree, dir.id)) {
+            if (k.dir) {
+                if (!"Pack".equals(k.name)) collectPkgDocs(tree, k, depth + 1);
+                continue;
+            }
+            String n = k.name == null ? "" : k.name.toLowerCase(java.util.Locale.ROOT);
+            if (isSwitchPkgName(n)) {
+                pkgDocs.add(k);
+                pkgNames.add(k.name);
+            }
+        }
+    }
 
     private void find(Uri tree, Doc dir, int depth) {
         if (depth > 4 || (exefs != null && (romfs != null || romfsImage != null))) return;
@@ -1209,8 +1467,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         // for the setup to look stuck - issue #17)
         if (anyRomfs || dir == exefs) return;
         for (Doc k : kids) {
-            String n = k.name == null ? "" : k.name.toLowerCase();
-            if (n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nca") || n.endsWith(".nsz") || n.endsWith(".xcz")) packages = true;
+            String n = k.name == null ? "" : k.name.toLowerCase(java.util.Locale.ROOT);
+            if (isSwitchPkgName(n)) {
+                packages = true;
+                pkgDocs.add(k);
+                pkgNames.add(k.name);
+            }
             if (k.dir && !"Pack".equals(k.name)) find(tree, k, depth + 1);
         }
     }
@@ -1326,11 +1588,25 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             listedTwice = 0;
             searched = 0;
             packages = false;
+            pkgDocs.clear();
+            pkgNames.clear();
             Doc root = new Doc();
             root.id = DocumentsContract.getTreeDocumentId(tree);
             root.dir = true;
             find(tree, root, 0);
             if (exefs == null || (romfs == null && romfsImage == null)) {
+                if (packages && !pkgDocs.isEmpty() && switchKeysStatus().startsWith("1|")) {
+                    int rc = 5;
+                    BuildService.start(self);
+                    try {
+                        int[] fds = openDocFds(tree, pkgDocs);
+                        rc = nativeImportPackages(fds, pkgNames.toArray(new String[0]));
+                        nativeImportDone(rc);
+                    } finally {
+                        if (rc != 0) BuildService.stop(self);
+                    }
+                    return;
+                }
                 nativeImportDone(packages ? 3 : 2);
                 return;
             }
@@ -1417,6 +1693,19 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             result = 5;
         }
         nativeImportDone(result);
+    }
+
+    private int[] openDocFds(Uri tree, List<Doc> docs) throws IOException {
+        int[] fds = new int[docs.size()];
+        for (int i = 0; i < docs.size(); i++) {
+            try {
+                fds[i] = docFd(tree, docs.get(i));
+            } catch (Exception e) {
+                for (int j = 0; j < i; j++) closeQuietly(fds[j]);
+                throw e;
+            }
+        }
+        return fds;
     }
 
     // A document's data as a descriptor the native side reads and closes

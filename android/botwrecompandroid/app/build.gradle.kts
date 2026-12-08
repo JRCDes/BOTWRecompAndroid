@@ -102,7 +102,7 @@ val prepareBotwRecompAndroid by tasks.registering {
     val karla = listOf("Regular", "Medium", "Text", "SemiBold", "Bold").map { repo.resolve("third_party/fonts/Karla/Karla-$it.ttf") }
     val uiIcons = repo.resolve("assets/artwork/ui-icons-v2@3x.png")
     val sheikahIcons = repo.resolve("assets/artwork/ui-icons-sheikah-v3@3x.png")  // (the approved illustrated icons, v3)
-    val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so")
+    val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so", "libnstool.so")
     val bundledDrivers = deps.resolve("drivers").listFiles { f -> f.isFile && f.name.endsWith(".zip") }?.toList() ?: listOf()
     inputs.files(smaa, font, icon, background, touchSkin, touchActions, uiIcons, sheikahIcons)
     inputs.files(karla)

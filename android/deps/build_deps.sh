@@ -109,5 +109,27 @@ if [ ! -f "$P/lib/libshaderc_shared.so" ]; then
     cp "$W/shaderc/build/libshaderc/libshaderc_shared.so" "$P/lib/"
 fi
 
+# nstool (MIT): unpacks user-supplied Switch .nsp / .xci / .nca packages (including BKTR updates & DLC) with user's prod.keys
+if [ ! -f "$P/lib/libnstool.so" ]; then
+    if [ ! -d "$S/nstool-v1.9.2" ]; then
+        rm -rf "$S/nstool-v1.9.2.tmp"
+        git clone --recursive --branch v1.9.2 --depth 1 https://github.com/jakcron/nstool.git "$S/nstool-v1.9.2.tmp"
+        mv "$S/nstool-v1.9.2.tmp" "$S/nstool-v1.9.2"
+    fi
+    rm -rf "$W/nstool" "$W/nstool_bin"
+    cp -r "$S/nstool-v1.9.2" "$W/nstool"
+    HOST_BIN=$(echo "$NDK/toolchains/llvm/prebuilt"/*/bin | awk '{print $1}')
+    mkdir -p "$W/nstool_bin"
+    ln -sf "$HOST_BIN/llvm-ar$EXE" "$W/nstool_bin/ar$EXE"
+    PATH="$W/nstool_bin:$PATH" make -C "$W/nstool" -j"$JOBS" \
+        PROJECT_PLATFORM=GNU PROJECT_PLATFORM_ARCH=aarch64 \
+        CC="$HOST_BIN/aarch64-linux-android${API}-clang$EXE -O2 -Qunused-arguments -D_FILE_OFFSET_BITS=64" \
+        CXX="$HOST_BIN/aarch64-linux-android${API}-clang++$EXE -O2 -Qunused-arguments -D_FILE_OFFSET_BITS=64" \
+        ARCHFLAGS="-fPIC -pie -static-libstdc++ -Wl,-z,max-page-size=16384" \
+        deps program
+    cp "$W/nstool/bin/nstool" "$P/lib/libnstool.so"
+    "$HOST_BIN/llvm-strip$EXE" --strip-unneeded "$P/lib/libnstool.so"
+fi
+
 echo "deps: $P"
 ls "$P/lib"
