@@ -1865,7 +1865,7 @@ static bool launcher_pad_event(const SDL_Event &e) {
         io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP: {
-        ImGuiKey k = launcher_pad_key(e.gbutton.button);
+        ImGuiKey k = launcher_pad_key((Uint8)input_normalize_pad_button(e.gbutton.button, (uint32_t)e.gbutton.which));
 #ifdef __ANDROID__
         // ImGui ignores A while its nav cursor is hidden, as it starts out (PLAY focused at launch): A did nothing until
         // the d-pad had moved the selection. A controller press shows it, so this very press acts

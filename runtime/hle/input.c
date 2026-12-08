@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #include <ctype.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,8 +40,48 @@ static uint8_t test_keys[SDL_SCANCODE_COUNT];
 static _Atomic uint32_t test_pad;
 static _Atomic int32_t test_lx, test_ly;  // (a resting stick's drift: "lstick" in LARECOMP_HOST_INPUT)
 static bool host_test;  // (then a real controller is left out: the player's own pad must not spoil the test)
+#define TEST_DEVICE 0x7E57u
 
 static int held_key(int sc) { return sc > 0 && sc < SDL_SCANCODE_COUNT && (keys_down[sc] || test_keys[sc]); }
+
+static bool pad_name_has(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nl = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < nl && hay[i] && tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+bool input_pad_is_nintendo_std(uint32_t which) {
+    if (which == TEST_DEVICE) return false;
+    if (g_settings.pad_layout == 0) return false;
+    if (g_settings.pad_layout == 1) return true;
+    SDL_GamepadType t = which ? SDL_GetGamepadTypeForID((SDL_JoystickID)which) : SDL_GAMEPAD_TYPE_UNKNOWN;
+    uint16_t vid = which ? SDL_GetGamepadVendorForID((SDL_JoystickID)which) : 0;
+    const char *nm = which ? SDL_GetGamepadNameForID((SDL_JoystickID)which) : NULL;
+    // Nintendo Switch Pro/Joy-Con, PlayStation, and Xbox/Microsoft (including AYN Xbox mode 0x045e) already use positional face indices.
+    if (vid == 0x057e || vid == 0x054c || vid == 0x045e ||
+        t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5 ||
+        t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE ||
+        (nm && pad_name_has(nm, "xbox")))
+        return false;
+    if (settings_is_ayn_thor()) return true;
+    return nm && (pad_name_has(nm, "ayn") || pad_name_has(nm, "thor") || pad_name_has(nm, "odin"));
+}
+
+int input_normalize_pad_button(int btn, uint32_t which) {
+    if (!input_pad_is_nintendo_std(which)) return btn;
+    switch (btn) {
+    case SDL_GAMEPAD_BUTTON_SOUTH: return SDL_GAMEPAD_BUTTON_EAST;
+    case SDL_GAMEPAD_BUTTON_EAST:  return SDL_GAMEPAD_BUTTON_SOUTH;
+    case SDL_GAMEPAD_BUTTON_WEST:  return SDL_GAMEPAD_BUTTON_NORTH;
+    case SDL_GAMEPAD_BUTTON_NORTH: return SDL_GAMEPAD_BUTTON_WEST;
+    default: return btn;
+    }
+}
 
 // Through the bindings (runtime/hle/bindings.c: g_bind_key), read on every key event, so a rebind applies at once.
 static void recompute_keyboard(void) {
@@ -58,8 +99,10 @@ static void recompute_keyboard(void) {
 static void recompute_pad(void) {
     uint32_t host = test_pad;
     for (int p = 0; p < npads && !host_test; p++) {
+        SDL_JoystickID jid = SDL_GetGamepadID(pads[p]);
         for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
-            if (SDL_GetGamepadButton(pads[p], (SDL_GamepadButton)i)) host |= 1u << i;
+            if (SDL_GetGamepadButton(pads[p], (SDL_GamepadButton)i))
+                host |= 1u << input_normalize_pad_button(i, (uint32_t)jid);
         if (SDL_GetGamepadAxis(pads[p], SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
         if (SDL_GetGamepadAxis(pads[p], SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
     }
@@ -112,7 +155,6 @@ void input_reset(void) {
 volatile int g_debug_frame_request;  // F9: dump the next frame's passes (build/pass_*.png) + draw log
 
 // Events a test pushes (LARECOMP_HOST_INPUT type: / sdlkey: / sdlpad:) carry this device id: they go the whole way, menu first.
-#define TEST_DEVICE 0x7E57u
 static bool test_event(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: return e->key.which == TEST_DEVICE;
@@ -152,7 +194,7 @@ bool input_user_blocked(const SDL_Event *e) {
 static _Atomic int pad_family;
 static void note_family(void) {
     int f = 0;
-    if (pad) switch (SDL_GetGamepadType(pad)) {
+    if (pad && !input_pad_is_nintendo_std((uint32_t)SDL_GetGamepadID(pad))) switch (SDL_GetGamepadType(pad)) {
         case SDL_GAMEPAD_TYPE_XBOX360: case SDL_GAMEPAD_TYPE_XBOXONE: f = 1; break;
         case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5: f = 2; break;
         default: break;
@@ -213,7 +255,8 @@ static void pad_open(SDL_JoystickID id) {
     if (!g) { LOG("[input] gamepad %u: %s\n", (unsigned)id, SDL_GetError()); return; }
     pads[npads++] = g;
     pad = pads[0];
-    LOG("[input] gamepad %u: %s (type %d, %d open)\n", (unsigned)id, SDL_GetGamepadName(g), (int)SDL_GetGamepadType(g), npads);
+    LOG("[input] gamepad %u: %s (type %d, %d open, layout %s)\n", (unsigned)id, SDL_GetGamepadName(g),
+        (int)SDL_GetGamepadType(g), npads, input_pad_is_nintendo_std((uint32_t)id) ? "Nintendo standard" : "positional");
     {   // what a report needs for a pad that misbehaves (#370): the ids and the mapping SDL took, button by button
         SDL_Joystick *j = SDL_GetGamepadJoystick(g);
         char *map = SDL_GetGamepadMapping(g);

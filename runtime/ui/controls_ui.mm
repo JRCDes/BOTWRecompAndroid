@@ -170,6 +170,20 @@ extern "C" void controls_bindings_draw(float scale) {
     if (n > 0) snprintf(line, sizeof line, tr("Controller: %s  (%s button names)"), pad_name ? pad_name : tr("connected"), fam_name[fam % 3]);
     else snprintf(line, sizeof line, tr("No controller connected  (%s button names shown)"), fam_name[fam % 3]);
     opt_section("Controller buttons");
+    {
+        static const char *const layout_names[] = {
+            "Auto (Nintendo on Thor Standard)",
+            "Nintendo (Standard Android)",
+            "Positional (Xbox / PS / Switch Pro)"
+        };
+        int li = g_settings.pad_layout < 0 ? 0 : g_settings.pad_layout ? 1 : 2;
+        if (opt_choice("Face button layout", &li, layout_names, 3, 0,
+                       "Matches face buttons by Nintendo labels (A=Right, B=Bottom, X=Top, Y=Left) when your handheld "
+                       "is in Standard Android button mode instead of Xbox mode.")) {
+            g_settings.pad_layout = li == 0 ? -1 : li == 1 ? 1 : 0;
+            settings_save();
+        }
+    }
     opt_info(line, "", keys ? "Select a binding, then press the new button or key. Esc (or 5 seconds) cancels. A button "
                               "that's already in use swaps with the old one."
                             : "Select a binding, then press the new button. 5 seconds without a press cancel. A button "

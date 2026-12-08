@@ -40,6 +40,7 @@ Settings g_settings = {
     .movie_audio = true,
     .motion = true,
     .pad_gyro_axes_rev = PAD_GYRO_AXES_REV,
+    .pad_layout = -1,
     .shadows = true,
     .coop_port = 47000,
 #ifdef __ANDROID__
@@ -243,16 +244,47 @@ static bool strcasestr_ascii(const char *hay, const char *needle) {
     return false;
 }
 
+static bool any_prop_has(const char *const *props, size_t n, const char *needle) {
+    char buf[PROP_VALUE_MAX];
+    for (size_t i = 0; i < n; i++) {
+        buf[0] = 0;
+        if (__system_property_get(props[i], buf) > 0 && strcasestr_ascii(buf, needle)) return true;
+    }
+    return false;
+}
+
+static bool android_is_ayn_thor(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        static const char *const mfg_props[] = {
+            "ro.product.manufacturer", "ro.product.brand",
+            "ro.product.vendor.manufacturer", "ro.product.vendor.brand"
+        };
+        static const char *const model_props[] = {
+            "ro.product.model", "ro.product.device", "ro.product.name",
+            "ro.product.vendor.model", "ro.product.vendor.device"
+        };
+        bool has_ayn = any_prop_has(mfg_props, sizeof mfg_props / sizeof *mfg_props, "ayn")
+                    || any_prop_has(model_props, sizeof model_props / sizeof *model_props, "ayn");
+        bool has_thor = any_prop_has(model_props, sizeof model_props / sizeof *model_props, "thor");
+        cached = (has_ayn && has_thor) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+bool settings_is_ayn_thor(void) { return android_is_ayn_thor(); }
+
 static void android_apply_device_defaults(void) {
     char mfg[PROP_VALUE_MAX] = "", model[PROP_VALUE_MAX] = "";
     __system_property_get("ro.product.manufacturer", mfg);
     __system_property_get("ro.product.model", model);
-    if (strcasestr_ascii(mfg, "ayn") && strcasestr_ascii(model, "thor")) {
+    if (android_is_ayn_thor()) {
         // AYN Thor: 120 Hz 1080p top AMOLED, active fan cooling, built-in Hall-effect controller, 1240x1080 bottom display.
         g_settings.fps_mode = 4;  // 40 fps (exact 3-vsync cadence at 120 Hz)
         g_settings.out_lines = 1080;
         g_settings.upscaler = UPSCALE_SGSR1;
         g_settings.dual_screen = -1;
+        g_settings.pad_layout = -1;
         LOG("[settings] device profile: AYN Thor (%s %s)\n", mfg, model);
     } else if (strcasestr_ascii(mfg, "samsung") && strcasestr_ascii(model, "SM-S918")) {
         // Galaxy S23 Ultra: 120 Hz QHD+ AMOLED, Adreno 740, passive cooling.
@@ -355,6 +387,10 @@ void settings_load(void) {
         else if (!strcmp(key, "motion_flat")) g_settings.motion_flat = atoi(val) != 0;
         else if (!strcmp(key, "pad_gyro_axes")) g_settings.pad_gyro_axes = atoi(val) >= 0 && atoi(val) <= 3 ? atoi(val) : 0;
         else if (!strcmp(key, "pad_gyro_axes_rev")) g_settings.pad_gyro_axes_rev = atoi(val), pad_gyro_axes_rev_key = true;
+        else if (!strcmp(key, "pad_layout")) {
+            g_settings.pad_layout = !strcmp(val, "auto") || !strcmp(val, "-1") ? -1
+                                  : !strcmp(val, "nintendo") || !strcmp(val, "1") ? 1 : 0;
+        }
         else if (!strcmp(key, "frame_generation")) g_settings.lsfg = atoi(val) != 0;
         else if (!strcmp(key, "frame_generation_mult")) g_settings.lsfg_mult = atoi(val);
         else if (!strcmp(key, "frame_generation_flow")) g_settings.lsfg_flow = atoi(val);
@@ -502,6 +538,7 @@ static void settings_save_locked(void) {
     fprintf(f, "motion = %d\nmotion_source = %d\nmotion_flat = %d\n", g_settings.motion, g_settings.motion_source,
             g_settings.motion_flat);
     fprintf(f, "pad_gyro_axes = %d\n", g_settings.pad_gyro_axes);
+    fprintf(f, "pad_layout = %s\n", g_settings.pad_layout < 0 ? "auto" : g_settings.pad_layout ? "1" : "0");
     if (g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV || g_settings.pad_gyro_axes == 0)
         fprintf(f, "pad_gyro_axes_rev = %d\n",
                 g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV ? g_settings.pad_gyro_axes_rev : PAD_GYRO_AXES_REV);
@@ -615,4 +652,6 @@ void settings_set_pad_gyro_axes(int val) {
 #ifdef __ANDROID__
 // Settings > "Switch-style core turns" (kernel.c core0_init reads it when the game's threads first take turns)
 bool settings_core_turns(void) { return g_settings.core_turns; }
+#else
+bool settings_is_ayn_thor(void) { return false; }
 #endif

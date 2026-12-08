@@ -39,6 +39,8 @@ int bind_label_family(void);                   // the connected controller's fam
 bool input_pad_usable(uint32_t id);  // id: an SDL_JoystickID
 bool input_pad_present(void);
 uint32_t input_pad_first(void);      // the first usable one's id, 0: none
+bool input_pad_is_nintendo_std(uint32_t joystick_id);
+int input_normalize_pad_button(int btn, uint32_t joystick_id);
 void bind_reset(int dev);
 bool bind_is_default(int dev);
 bool bind_is_default_slot(int dev, int slot);

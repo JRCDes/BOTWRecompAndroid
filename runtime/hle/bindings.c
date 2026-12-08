@@ -86,7 +86,7 @@ int bind_label_family(void) {
     int f = input_pad_family();
     if (f) return f;
     SDL_JoystickID first = input_pad_first();  // start screen: input.c hasn't opened a pad yet
-    int t = first ? SDL_GetGamepadTypeForID(first) : 0;
+    int t = first && !input_pad_is_nintendo_std((uint32_t)first) ? SDL_GetGamepadTypeForID(first) : 0;
     return t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE ? 1 :
            t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5 ? 2 : 0;
 }
@@ -183,7 +183,7 @@ bool bind_capture_event(const SDL_Event *e) {
         // Home / Guide opens the menu; a keyboard capture ignores the controller (it times out, or Esc)
         if (dev != BIND_DEV_PAD || e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE || e->gbutton.button >= SDL_GAMEPAD_BUTTON_COUNT) return true;
         cap_dev = -1;
-        assign(dev, cap_slot, e->gbutton.button);
+        assign(dev, cap_slot, input_normalize_pad_button(e->gbutton.button, (uint32_t)e->gbutton.which));
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
         return true;
