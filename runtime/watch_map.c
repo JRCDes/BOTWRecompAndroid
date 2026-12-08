@@ -8,11 +8,13 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "hle.h"
 #include "platform.h"
 #include "settings.h"
+#include "thor_assets.h"
 #include "ui/menu.h"
 
 extern int g_start_screen;
@@ -283,12 +285,32 @@ static bool read_player_and_map(bool *is_190_out, float position[3], char headin
     return true;
 }
 
-static int read_selected_rune_safe(void) {
+static int read_selected_rune_safe(uint32_t *owned_out) {
+    static const uint32_t k_rune_got[8] = {
+        0x191bccf9u, 0x3e4a4bd5u, 0x795e7bbcu, 0x7504085du,
+        0x5992b256u, 0xf7dd3e03u, 0xc9328299u, 0x89ebcae4u
+    };
+    if (owned_out) *owned_out = 0xFFu;
     if (g_game_version != 190) return -1;
     uint64_t live = 0, flag = 0;
     if (!live_flags_190(&live) || !scalar_flag_direct(live, 0x18, 0xa439d800u, 0x1c, &flag)) return -1;
     int32_t val = -1;
     if (!read_guest(flag + 0x18, &val, 4)) return -1;
+    if (owned_out) {
+        uint32_t mask = 0;
+        bool all = true;
+        for (int i = 0; i < 8; i++) {
+            uint64_t bf = 0;
+            uint8_t b = 0;
+            if (!scalar_flag_direct(live, 0x08, k_rune_got[i], 0x0c, &bf) || !read_guest(bf + 0x0b, &b, 1)) {
+                all = false;
+                break;
+            }
+            if (b) mask |= (1u << i);
+        }
+        if (mask & 1u) mask |= 2u;
+        if (all && mask) *owned_out = mask;
+    }
     return (val >= 0 && val <= 7) ? val : -1;
 }
 
@@ -393,7 +415,7 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
     uint64_t info = 0, actor = 0;
     if (in_game) have_world = read_player_and_map(&is_190, pos, heading, map, &info, &actor);
 
-    int rune = in_game ? read_selected_rune_safe() : -1;
+    int rune = in_game ? read_selected_rune_safe(NULL) : -1;
     char eq[4][64] = {{0}};
     if (in_game) read_equipped_safe(eq);
 
@@ -440,5 +462,115 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeQuickAc
     default:
         break;
     }
+}
+
+static jintArray argb_to_jint_array(JNIEnv *env, int w, int h, uint32_t *argb) {
+    if (!argb || w <= 0 || h <= 0) { free(argb); return NULL; }
+    size_t npx = (size_t)w * (size_t)h;
+    jintArray arr = (*env)->NewIntArray(env, (jsize)(npx + 2));
+    if (!arr) { free(argb); return NULL; }
+    jint hdr[2] = {(jint)w, (jint)h};
+    (*env)->SetIntArrayRegion(env, arr, 0, 2, hdr);
+    (*env)->SetIntArrayRegion(env, arr, 2, (jsize)npx, (const jint *)argb);
+    free(argb);
+    return arr;
+}
+
+JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMapTile(
+        JNIEnv *env, jclass cls, jint col, jint row, jint maxDim) {
+    (void)cls;
+    int w = 0, h = 0;
+    uint32_t *argb = NULL;
+    if (!thor_decode_map_tile((int)col, (int)row, (int)maxDim, &w, &h, &argb)) return NULL;
+    return argb_to_jint_array(env, w, h, argb);
+}
+
+JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeItemIcon(
+        JNIEnv *env, jclass cls, jstring actor_j) {
+    (void)cls;
+    if (!actor_j) return NULL;
+    const char *actor = (*env)->GetStringUTFChars(env, actor_j, NULL);
+    if (!actor) return NULL;
+    int w = 0, h = 0;
+    uint32_t *argb = NULL;
+    bool ok = thor_decode_item_icon(actor, &w, &h, &argb);
+    (*env)->ReleaseStringUTFChars(env, actor_j, actor);
+    if (!ok) return NULL;
+    return argb_to_jint_array(env, w, h, argb);
+}
+
+JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeInventoryState(JNIEnv *env, jclass cls) {
+    (void)cls;
+    bool in_game = !g_start_screen && !g_rt_unwind;
+    uint32_t runes_owned = 0xFFu;
+    int rune = in_game ? read_selected_rune_safe(&runes_owned) : -1;
+    uint64_t ref = g_game_version == 160 ? 0x2ca6d50ull : g_game_version == 182 ? 0x1cb6cf8ull : g_game_version == 190 ? 0x1e18570ull : 0;
+
+    const char *empty_hdr = "{\"inGame\":%s,\"gameVersion\":%d,\"rune\":%d,\"runesOwned\":%u,\"ready\":false,\"items\":[]}";
+    char empty[192];
+    snprintf(empty, sizeof empty, empty_hdr, in_game ? "true" : "false", g_game_version, rune, (unsigned)runes_owned);
+    if (!in_game || !ref) return (*env)->NewStringUTF(env, empty);
+
+    uint64_t inst = 0;
+    uint64_t head = 0, lo = 0, hi = 0, node = 0;
+    int32_t node_off = 0;
+    if (!read_ptr(MAIN_BASE + ref, &inst)) return (*env)->NewStringUTF(env, empty);
+    head = inst + 0x68;
+    lo = inst + 0x98;
+    hi = lo + 420ull * 0x298ull;
+    if (hi > GUEST_HI || !read_guest(head + 0x14, &node_off, 4) || node_off != 8 || !read_ptr(head + 8, &node))
+        return (*env)->NewStringUTF(env, empty);
+
+    char *items_buf = (char *)malloc(64000);
+    char *out = (char *)malloc(65536);
+    if (!items_buf || !out) {
+        free(items_buf);
+        free(out);
+        return (*env)->NewStringUTF(env, empty);
+    }
+    int items_used = 0;
+    items_buf[0] = 0;
+    int count = 0;
+    bool complete = true;
+    for (int n = 0; node != head; n++) {
+        if (n > 420) { complete = false; break; }
+        uint64_t item = node - 8;
+        if (item < lo || item >= hi || (item - lo) % 0x298ull) { complete = false; break; }
+        uint8_t raw[0x80];
+        if (!read_guest(item, raw, sizeof raw)) { complete = false; break; }
+
+        int32_t type = -1, item_use = -1, val = 0;
+        memcpy(&type, raw + 0x18, 4);
+        memcpy(&item_use, raw + 0x1c, 4);
+        memcpy(&val, raw + 0x20, 4);
+        uint8_t equipped = raw[0x24];
+        uint8_t in_inv = raw[0x25];
+        char actor[64] = {0};
+        memcpy(actor, raw + 0x3c, 63);
+        actor[63] = 0;
+
+        if (in_inv && type >= 0 && type <= 9 && safe_ascii_id(actor, 63)) {
+            char disp[160], a_esc[128], n_esc[320];
+            thor_lookup_item_name(actor, disp, sizeof disp);
+            json_escape(actor, a_esc, sizeof a_esc);
+            json_escape(disp, n_esc, sizeof n_esc);
+            int w = snprintf(items_buf + items_used, 64000 - (size_t)items_used,
+                             "%s{\"t\":%d,\"u\":%d,\"v\":%d,\"eq\":%s,\"a\":\"%s\",\"n\":\"%s\"}",
+                             count ? "," : "", type, item_use, val, equipped ? "true" : "false", a_esc, n_esc);
+            if (w > 0 && (size_t)(items_used + w) < 64000) {
+                items_used += w;
+                count++;
+            }
+        }
+        if (!read_ptr(node + 8, &node)) { complete = false; break; }
+    }
+
+    snprintf(out, 65536,
+             "{\"inGame\":true,\"gameVersion\":%d,\"rune\":%d,\"runesOwned\":%u,\"ready\":%s,\"items\":[%s]}",
+             g_game_version, rune, (unsigned)runes_owned, complete ? "true" : "false", complete ? items_buf : "");
+    jstring ret = (*env)->NewStringUTF(env, out);
+    free(items_buf);
+    free(out);
+    return ret;
 }
 #endif
