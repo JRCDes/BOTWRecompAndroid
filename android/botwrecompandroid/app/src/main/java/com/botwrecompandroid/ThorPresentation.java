@@ -2,6 +2,7 @@ package com.botwrecompandroid;
 
 import android.app.Presentation;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
@@ -25,10 +26,8 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.Locale;
@@ -665,31 +664,32 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
     }
 
     private final class CompanionPresentation extends Presentation {
-        private TextView topStatsBadge, topBatteryBadge;
-        private Button tabSlateBtn, tabPerfBtn, tabSyncBtn, headerMenuBtn;
-        private LinearLayout pageSlate, pagePerf, pageSync;
+        private static final String PREFS_NAME = "thor_companion";
+        private static final String KEY_TAB = "active_tab";
+        private static final String KEY_MAP_FULL = "map_fullscreen";
 
-        // Tab 0: Slate & Map
+        private SharedPreferences prefs;
+        private int activeTab = 0; // 0 Slate, 1 Map Only, 2 Perf & Controls
+        private boolean mapFullscreen = false;
+
+        private LinearLayout rootLayout, topBar, tabRow;
+        private TextView topStatsBadge, topBatteryBadge, mapHudBadge;
+        private Button tabSlateBtn, tabMapBtn, tabPerfBtn, headerMenuBtn;
+        private LinearLayout pageSlate, slateRightCol, pagePerf;
+        private FrameLayout mapCard;
+
+        // Tab 0 & Tab 1 shared map + Tab 0 side column
         private HyruleMapView mapView;
-        private Button btnFollow, btnZoomIn, btnZoomOut;
+        private Button btnFollow, btnZoomIn, btnZoomOut, btnMapFullscreen;
         private CompassView compass;
         private TextView worldText, runeText, gearText, quickStatusText;
         private Button qBtn30, qBtn40, qBtn60, qBtnHud;
 
-        // Tab 1: Perf & Controls
+        // Tab 2: Perf & Controls
         private FrameHistoryView frameHist;
         private TextView perfDetailText, driverText;
         private Button pBtnAuto, pBtn20, pBtn30, pBtn40, pBtn60;
         private Button pBtnHud, pBtnShadows, pBtnThermal, pBtnMenu;
-
-        // Tab 2: Wi-Fi Sync (pure touch UI so FLAG_NOT_FOCUSABLE never loses focus)
-        private TextView lanSummaryText, pinEntryText, peersHeaderText;
-        private Button btnToggleSync, btnMatchPin, btnClearPin;
-        private LinearLayout peersContainer;
-        private String enteredPin = "";
-        private String lastLanPeersSig = "";
-        private boolean localLanEnabled = false;
-        private String localLanPin = "";
 
         private boolean curShowFps = true, curShadows = true, curThermalCap = true;
 
@@ -706,13 +706,17 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
 
-            LinearLayout root = new LinearLayout(getContext());
-            root.setOrientation(LinearLayout.VERTICAL);
-            root.setBackgroundColor(BG_ROOT);
-            root.setPadding(20, 16, 20, 16);
+            prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            int savedTab = prefs.getInt(KEY_TAB, 0);
+            mapFullscreen = prefs.getBoolean(KEY_MAP_FULL, false);
+
+            rootLayout = new LinearLayout(getContext());
+            rootLayout.setOrientation(LinearLayout.VERTICAL);
+            rootLayout.setBackgroundColor(BG_ROOT);
+            rootLayout.setPadding(20, 16, 20, 16);
 
             // Top persistent Sheikah header bar
-            LinearLayout topBar = new LinearLayout(getContext());
+            topBar = new LinearLayout(getContext());
             topBar.setOrientation(LinearLayout.HORIZONTAL);
             topBar.setGravity(Gravity.CENTER_VERTICAL);
 
@@ -741,30 +745,28 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             headerMenuBtn.setPadding(20, 8, 20, 8);
             topBar.addView(headerMenuBtn, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            root.addView(topBar, lpMargin(0, 0, 0, 10));
+            rootLayout.addView(topBar, lpMargin(0, 0, 0, 10));
 
             // Tab switcher row
-            LinearLayout tabRow = new LinearLayout(getContext());
+            tabRow = new LinearLayout(getContext());
             tabRow.setOrientation(LinearLayout.HORIZONTAL);
-            tabSlateBtn = makeBtn("Slate & Map", () -> switchTab(0));
-            tabPerfBtn = makeBtn("Perf & Controls", () -> switchTab(1));
-            tabSyncBtn = makeBtn("Wi-Fi Sync", () -> switchTab(2));
-            addWeighted(tabRow, tabSlateBtn, tabPerfBtn, tabSyncBtn);
-            root.addView(tabRow, lpMargin(0, 0, 0, 12));
+            tabSlateBtn = makeBtn("Slate", () -> switchTab(0));
+            tabMapBtn = makeBtn("Map Only", () -> switchTab(1));
+            tabPerfBtn = makeBtn("Perf & Controls", () -> switchTab(2));
+            addWeighted(tabRow, tabSlateBtn, tabMapBtn, tabPerfBtn);
+            rootLayout.addView(tabRow, lpMargin(0, 0, 0, 12));
 
             // Content host
             FrameLayout pages = new FrameLayout(getContext());
             pageSlate = buildSlatePage();
             pagePerf = buildPerfPage();
-            pageSync = buildSyncPage();
             pages.addView(pageSlate, matchParent());
             pages.addView(pagePerf, matchParent());
-            pages.addView(pageSync, matchParent());
-            root.addView(pages, new LinearLayout.LayoutParams(
+            rootLayout.addView(pages, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-            setContentView(root);
-            switchTab(0);
+            setContentView(rootLayout);
+            switchTab(savedTab >= 0 && savedTab <= 2 ? savedTab : 0);
             refresh();
         }
 
@@ -773,14 +775,34 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             page.setOrientation(LinearLayout.HORIZONTAL);
             page.setWeightSum(1f);
 
-            // Left: Interactive Hyrule Radar Map with overlay controls
-            FrameLayout mapCard = new FrameLayout(getContext());
+            // Left (or full screen in Map Only tab): Interactive Hyrule Radar Map with overlay controls
+            mapCard = new FrameLayout(getContext());
             styleBox(mapCard, BG_CARD, CYAN_DIM, 18f);
             mapCard.setPadding(10, 10, 10, 10);
 
             mapView = new HyruleMapView(getContext());
             mapView.setOnModeChanged(() -> ui.post(this::updateMapFollowButton));
             mapCard.addView(mapView, matchParent());
+
+            mapHudBadge = makeCardText(12f, TEXT_PRIMARY);
+            mapHudBadge.setPadding(14, 8, 14, 8);
+            styleBox(mapHudBadge, 0xCC091018, CYAN_DIM, 12f);
+            FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.START);
+            hlp.setMargins(10, 10, 10, 10);
+            mapCard.addView(mapHudBadge, hlp);
+
+            btnMapFullscreen = makeBtn("Hide Bar", () -> {
+                mapFullscreen = !mapFullscreen;
+                if (prefs != null) prefs.edit().putBoolean(KEY_MAP_FULL, mapFullscreen).apply();
+                applyMapLayout();
+            });
+            FrameLayout.LayoutParams fblp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM | Gravity.START);
+            fblp.setMargins(10, 10, 10, 10);
+            mapCard.addView(btnMapFullscreen, fblp);
 
             LinearLayout mapBtns = new LinearLayout(getContext());
             mapBtns.setOrientation(LinearLayout.HORIZONTAL);
@@ -806,7 +828,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             page.addView(mapCard, leftLp);
 
             // Right: Compass + Position + Gear + Quick Controls
-            LinearLayout right = new LinearLayout(getContext());
+            slateRightCol = new LinearLayout(getContext());
+            LinearLayout right = slateRightCol;
             right.setOrientation(LinearLayout.VERTICAL);
 
             LinearLayout compassRow = new LinearLayout(getContext());
@@ -900,94 +923,41 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             return page;
         }
 
-        private LinearLayout buildSyncPage() {
-            LinearLayout page = new LinearLayout(getContext());
-            page.setOrientation(LinearLayout.VERTICAL);
-
-            // Top summary + Enable toggle
-            LinearLayout hdrRow = new LinearLayout(getContext());
-            hdrRow.setOrientation(LinearLayout.HORIZONTAL);
-            hdrRow.setGravity(Gravity.CENTER_VERTICAL);
-            lanSummaryText = makeCardText(13f, TEXT_PRIMARY);
-            LinearLayout.LayoutParams lslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lslp.setMarginEnd(12);
-            hdrRow.addView(lanSummaryText, lslp);
-
-            btnToggleSync = makeBtn("Turn On Sync", () -> {
-                BOTWRecompAndroidActivity.lanSyncSetEnabled(!localLanEnabled);
-                lastLanPeersSig = "";
-                refresh();
-            });
-            btnToggleSync.setPadding(22, 12, 22, 12);
-            hdrRow.addView(btnToggleSync, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            page.addView(wrapViewCard(hdrRow), lpMargin(0, 0, 0, 10));
-
-            // Touch PIN pad (no soft keyboard / focus needed)
-            LinearLayout pinCard = new LinearLayout(getContext());
-            pinCard.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout pinTop = new LinearLayout(getContext());
-            pinTop.setOrientation(LinearLayout.HORIZONTAL);
-            pinTop.setGravity(Gravity.CENTER_VERTICAL);
-            pinEntryText = makeCardText(14f, GOLD);
-            pinEntryText.setTypeface(Typeface.DEFAULT_BOLD);
-            LinearLayout.LayoutParams pelp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            pinTop.addView(pinEntryText, pelp);
-
-            btnMatchPin = makeBtn("Use Own PIN", () -> {
-                if (localLanPin != null && !localLanPin.isEmpty()) {
-                    enteredPin = localLanPin;
-                    updatePinDisplay();
-                }
-            });
-            btnClearPin = makeBtn("Clear", () -> {
-                enteredPin = "";
-                updatePinDisplay();
-            });
-            pinTop.addView(btnMatchPin, compactBtnLp(8));
-            pinTop.addView(btnClearPin, compactBtnLp(8));
-            pinCard.addView(pinTop, lpMargin(0, 0, 0, 8));
-
-            LinearLayout numRow = new LinearLayout(getContext());
-            numRow.setOrientation(LinearLayout.HORIZONTAL);
-            Button[] digits = new Button[10];
-            for (int d = 0; d < 10; d++) {
-                final String digit = String.valueOf((d + 1) % 10);
-                digits[d] = makeBtn(digit, () -> {
-                    if (enteredPin.length() >= 4) enteredPin = "";
-                    enteredPin += digit;
-                    updatePinDisplay();
-                });
-                digits[d].setPadding(4, 8, 4, 8);
-            }
-            addWeighted(numRow, digits);
-            pinCard.addView(numRow);
-            page.addView(wrapViewCard(pinCard), lpMargin(0, 0, 0, 10));
-
-            peersHeaderText = makeCardText(12f, CYAN);
-            peersHeaderText.setTypeface(Typeface.DEFAULT_BOLD);
-            peersHeaderText.setText("NEARBY DEVICES (AYN THOR ↔ GALAXY S23 ULTRA)");
-            page.addView(peersHeaderText, lpMargin(4, 0, 0, 6));
-
-            ScrollView scroll = new ScrollView(getContext());
-            peersContainer = new LinearLayout(getContext());
-            peersContainer.setOrientation(LinearLayout.VERTICAL);
-            scroll.addView(peersContainer, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            page.addView(scroll, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-            updatePinDisplay();
-            return page;
+        private void switchTab(int idx) {
+            activeTab = idx;
+            if (prefs != null) prefs.edit().putInt(KEY_TAB, idx).apply();
+            boolean showMapContainer = idx == 0 || idx == 1;
+            pageSlate.setVisibility(showMapContainer ? View.VISIBLE : View.GONE);
+            pagePerf.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+            styleBtn(tabSlateBtn, idx == 0);
+            styleBtn(tabMapBtn, idx == 1);
+            styleBtn(tabPerfBtn, idx == 2);
+            applyMapLayout();
         }
 
-        private void switchTab(int idx) {
-            pageSlate.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
-            pagePerf.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
-            pageSync.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
-            styleBtn(tabSlateBtn, idx == 0);
-            styleBtn(tabPerfBtn, idx == 1);
-            styleBtn(tabSyncBtn, idx == 2);
+        private void applyMapLayout() {
+            boolean mapOnly = activeTab == 1;
+            boolean edgeToEdge = mapOnly && mapFullscreen;
+            topBar.setVisibility(edgeToEdge ? View.GONE : View.VISIBLE);
+            tabRow.setVisibility(edgeToEdge ? View.GONE : View.VISIBLE);
+            if (edgeToEdge) {
+                rootLayout.setPadding(0, 0, 0, 0);
+                mapCard.setPadding(0, 0, 0, 0);
+                styleBox(mapCard, BG_CARD, 0x00000000, 0f);
+            } else {
+                rootLayout.setPadding(20, 16, 20, 16);
+                mapCard.setPadding(10, 10, 10, 10);
+                styleBox(mapCard, BG_CARD, CYAN_DIM, 18f);
+            }
+            slateRightCol.setVisibility(mapOnly ? View.GONE : View.VISIBLE);
+            LinearLayout.LayoutParams mlp = (LinearLayout.LayoutParams) mapCard.getLayoutParams();
+            mlp.weight = mapOnly ? 1f : 0.56f;
+            mlp.setMarginEnd(mapOnly ? 0 : 12);
+            mapCard.setLayoutParams(mlp);
+            mapHudBadge.setVisibility(mapOnly ? View.VISIBLE : View.GONE);
+            btnMapFullscreen.setVisibility(mapOnly ? View.VISIBLE : View.GONE);
+            btnMapFullscreen.setText(edgeToEdge ? "Show Bar" : "Full Screen");
+            styleBtn(btnMapFullscreen, edgeToEdge);
         }
 
         private void updateMapFollowButton() {
@@ -995,12 +965,6 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 styleBtn(btnFollow, mapView.isFollowPlayer());
                 btnFollow.setText(mapView.isFollowPlayer() ? "Following" : "Recenter");
             }
-        }
-
-        private void updatePinDisplay() {
-            if (pinEntryText == null) return;
-            String shown = enteredPin.isEmpty() ? "____" : (enteredPin + "____").substring(0, 4);
-            pinEntryText.setText("Remote Peer PIN:  " + shown);
         }
 
         private void safeAction(int action, int value) {
@@ -1056,6 +1020,19 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
                 mapView.updateTelemetry(inGame, worldReady, map, x, y, z, h, hasH);
                 updateMapFollowButton();
+                if (mapHudBadge != null) {
+                    if (!inGame) {
+                        mapHudBadge.setText(String.format(Locale.ROOT, "Launcher · %.1f FPS", fps));
+                    } else if (!worldReady) {
+                        mapHudBadge.setText(String.format(Locale.ROOT, "Loading (v%d) · %.1f FPS",
+                                st.optInt("gameVersion", 0), fps));
+                    } else {
+                        String hdgCompact = hasH ? String.format(Locale.ROOT, "%s %.0f°", cardinal(h), h) : "--";
+                        mapHudBadge.setText(String.format(Locale.ROOT,
+                                "%s · %.0f, %.0f (Alt %.0fm) · %s · %.1f FPS",
+                                map, x, z, y, hdgCompact, fps));
+                    }
+                }
 
                 if (!inGame) {
                     worldText.setText("Prelaunch / Launcher active\n\nStart BOTW to view live Hyrule map");
@@ -1110,119 +1087,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 styleBtn(pBtnThermal, curThermalCap);
                 styleBtn(pBtnMenu, false);
                 styleBtn(headerMenuBtn, false);
-
-                // Tab 2 updates
-                refreshLanSync();
             } catch (Throwable ignored) { }
-        }
-
-        private void refreshLanSync() {
-            try {
-                String lanRaw = BOTWRecompAndroidActivity.lanSyncStateJson();
-                JSONObject lan = new JSONObject(lanRaw);
-                localLanEnabled = lan.optBoolean("enabled", false);
-                localLanPin = lan.optString("pin", "");
-                boolean busy = lan.optBoolean("busy", false);
-                String status = lan.optString("status", "");
-                String lastPeer = lan.optString("lastPeer", "");
-                String localIp = lan.optString("localIp", "127.0.0.1");
-                int port = lan.optInt("port", 18883);
-                int localSlots = lan.optInt("localSlots", 0);
-                String localHash = lan.optString("localHash", "");
-
-                styleBtn(btnToggleSync, localLanEnabled);
-                btnToggleSync.setText(localLanEnabled ? "Sync On (Tap to Stop)" : "Sync Off (Tap to Start)");
-
-                StringBuilder sb = new StringBuilder();
-                if (localLanEnabled) {
-                    sb.append(String.format(Locale.ROOT,
-                            "Listening at %s:%d  ·  Own PIN %s  ·  Local Saves: %d slot(s)",
-                            localIp, port, localLanPin.isEmpty() ? "----" : localLanPin, localSlots));
-                    if (!localHash.isEmpty()) sb.append(" (").append(localHash).append(")");
-                } else {
-                    sb.append("Wi-Fi Cross-Save is Off  ·  Local Saves: ").append(localSlots).append(" slot(s)");
-                }
-                if (busy) sb.append("\nTransfer in progress...");
-                else if (!status.isEmpty()) sb.append("\n").append(status);
-                lanSummaryText.setText(sb.toString());
-
-                JSONArray peers = lan.optJSONArray("peers");
-                int peerCount = peers != null ? peers.length() : 0;
-                String peersSig = busy + "|" + localLanEnabled + "|" + lastPeer + "|" + (peers != null ? peers.toString() : "");
-                if (!peersSig.equals(lastLanPeersSig)) {
-                    lastLanPeersSig = peersSig;
-                    rebuildPeerRows(peers, busy, lastPeer);
-                }
-                peersHeaderText.setText("NEARBY DEVICES (" + peerCount + " FOUND)");
-            } catch (Throwable ignored) { }
-        }
-
-        private void rebuildPeerRows(JSONArray peers, boolean busy, String lastPeer) {
-            peersContainer.removeAllViews();
-            int n = peers != null ? peers.length() : 0;
-            if (n == 0) {
-                if (lastPeer != null && !lastPeer.isEmpty()) {
-                    peersContainer.addView(makePeerCard("Last Connected Peer", lastPeer, 0, 0,
-                            false, true, busy), lpMargin(0, 0, 0, 8));
-                } else {
-                    TextView empty = makeCardText(13f, TEXT_MUTED);
-                    empty.setText(localLanEnabled
-                            ? "Searching for Galaxy S23 Ultra or other BOTWRecompAndroid devices on the same Wi-Fi network..."
-                            : "Turn Wi-Fi Sync On here and on your Galaxy S23 Ultra (Saves tab) to discover and transfer saves directly.");
-                    peersContainer.addView(wrapViewCard(empty));
-                }
-                return;
-            }
-            for (int i = 0; i < n; i++) {
-                JSONObject p = peers.optJSONObject(i);
-                if (p == null) continue;
-                String name = p.optString("name", "Android Device");
-                String hostPort = p.optString("ip", "") + ":" + p.optInt("port", 18883);
-                int ver = p.optInt("ver", 190);
-                int slots = p.optInt("slots", 0);
-                boolean sameHash = p.optBoolean("sameHash", false);
-                boolean pinReq = p.optBoolean("pinRequired", true);
-                peersContainer.addView(makePeerCard(name, hostPort, ver, slots, sameHash, pinReq, busy),
-                        lpMargin(0, 0, 0, 8));
-            }
-        }
-
-        private LinearLayout makePeerCard(String name, String hostPort, int ver, int slots,
-                                          boolean sameHash, boolean pinReq, boolean busy) {
-            LinearLayout row = new LinearLayout(getContext());
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-
-            TextView info = makeCardText(13f, TEXT_PRIMARY);
-            if (ver > 0) {
-                info.setText(String.format(Locale.ROOT,
-                        "%s  (%s)\nv%d  ·  %d slot(s)  ·  %s  ·  %s",
-                        name, hostPort, ver, slots,
-                        sameHash ? "Saves Match" : "Differs",
-                        pinReq ? "PIN Required" : "No PIN"));
-            } else {
-                info.setText(name + "  (" + hostPort + ")\nSaved host · Tap Pull or Push to reconnect");
-            }
-            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            ilp.setMarginEnd(10);
-            row.addView(info, ilp);
-
-            Button pullBtn = makeBtn("Pull ↓", () -> {
-                String p = !enteredPin.isEmpty() ? enteredPin : localLanPin;
-                BOTWRecompAndroidActivity.lanSyncPull(hostPort, p);
-                refresh();
-            });
-            Button pushBtn = makeBtn("Push ↑", () -> {
-                String p = !enteredPin.isEmpty() ? enteredPin : localLanPin;
-                BOTWRecompAndroidActivity.lanSyncPush(hostPort, p);
-                refresh();
-            });
-            pullBtn.setEnabled(!busy);
-            pushBtn.setEnabled(!busy);
-            row.addView(pullBtn, compactBtnLp(0));
-            row.addView(pushBtn, compactBtnLp(8));
-
-            return wrapViewCard(row);
         }
 
         private String modeName(int m) {
