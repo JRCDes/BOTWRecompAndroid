@@ -121,12 +121,15 @@ if [ ! -f "$P/lib/libnstool.so" ]; then
     HOST_BIN=$(echo "$NDK/toolchains/llvm/prebuilt"/*/bin | awk '{print $1}')
     mkdir -p "$W/nstool_bin"
     ln -sf "$HOST_BIN/llvm-ar$EXE" "$W/nstool_bin/ar$EXE"
-    PATH="$W/nstool_bin:$PATH" make -C "$W/nstool" -j"$JOBS" \
-        PROJECT_PLATFORM=GNU PROJECT_PLATFORM_ARCH=aarch64 \
-        CC="$HOST_BIN/aarch64-linux-android${API}-clang$EXE -O2 -Qunused-arguments -D_FILE_OFFSET_BITS=64" \
-        CXX="$HOST_BIN/aarch64-linux-android${API}-clang++$EXE -O2 -Qunused-arguments -D_FILE_OFFSET_BITS=64" \
-        ARCHFLAGS="-fPIC -pie -static-libstdc++ -Wl,-z,max-page-size=16384" \
-        deps program
+    NSTOOL_MAKE=(
+        -C "$W/nstool" -j"$JOBS"
+        PROJECT_PLATFORM=GNU PROJECT_PLATFORM_ARCH=aarch64
+        CC="$HOST_BIN/aarch64-linux-android${API}-clang$EXE -O2 -Qunused-arguments -D_FILE_OFFSET_BITS=64"
+        CXX="$HOST_BIN/aarch64-linux-android${API}-clang++$EXE -O2 -Qunused-arguments -D_FILE_OFFSET_BITS=64"
+        ARCHFLAGS="-fPIC -pie -static-libstdc++ -Wl,-z,max-page-size=16384"
+    )
+    PATH="$W/nstool_bin:$PATH" make "${NSTOOL_MAKE[@]}" deps
+    PATH="$W/nstool_bin:$PATH" make "${NSTOOL_MAKE[@]}" program
     cp "$W/nstool/bin/nstool" "$P/lib/libnstool.so"
     "$HOST_BIN/llvm-strip$EXE" --strip-unneeded "$P/lib/libnstool.so"
 fi
