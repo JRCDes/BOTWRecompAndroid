@@ -2581,7 +2581,6 @@ static void prelaunch_tab(float sc) {
         }
         opt_group_end();
         if (!msg.empty()) ui::notice(msg.c_str(), failed);
-        if (!kmsg.empty()) ui::notice(kmsg.c_str(), kfail);
     }
     launcher_lan_sync_ui(false);
     opt_section("DLC");
