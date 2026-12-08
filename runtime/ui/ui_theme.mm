@@ -341,8 +341,8 @@ void background(ImDrawList *dl, ImVec2 a, ImVec2 b) {
 bool nav_focused(void) { return ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible; }
 
 void focus_ring(ImDrawList *dl, ImVec2 a, ImVec2 b, float r) {
-    float o = 3 * k + 1.5f * k;  // (3 out, the 3-wide line centred on its middle)
-    dl->AddRect(ImVec2(a.x - o, a.y - o), ImVec2(b.x + o, b.y + o), col::focus, r + o, 0, 3 * k);
+    float o = 2.5f * k + 1.0f * k;
+    dl->AddRect(ImVec2(a.x - o, a.y - o), ImVec2(b.x + o, b.y + o), col::focus, r + o, 0, 2 * k);
 }
 
 // ------------------------------------------------------------------ buttons

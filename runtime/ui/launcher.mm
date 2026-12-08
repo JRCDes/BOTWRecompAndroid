@@ -2698,22 +2698,22 @@ static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char
     ImGui::EndDisabled();
     ImGui::PopID();
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    float al = enabled ? 1 : 0.4f, r = (play ? 13 : 12) * k;
-    ImU32 fill = play ? (hov || held ? UI_RGBA(0xE9, 0xD9, 0xA8, 0xFF) : col::primary_fill)
-                      : kind == 2 ? UI_RGBA(0x23, 0x3C, 0x36, 0xED) : UI_RGBA(0x1B, 0x37, 0x38, 0xC7);
-    if (!play && (hov || held)) fill = UI_RGBA(0x30, 0x4D, 0x45, 0xFF);
-    ImU32 border = play ? UI_RGBA(0xFF, 0xF0, 0xBD, 0x44) : kind == 2 ? UI_RGBA(0xD8, 0xC9, 0x95, 0x55) : UI_RGBA(0xAC, 0xBD, 0xA3, 0x2B);
+    float al = enabled ? 1 : 0.4f, r = (play ? 12 : 11) * k;
+    ImU32 fill = play ? (hov || held ? UI_RGBA(0xD0, 0xC3, 0x99, 0xFF) : col::primary_fill)
+                      : kind == 2 ? UI_RGBA(0x18, 0x26, 0x27, 0xE6) : UI_RGBA(0x14, 0x20, 0x22, 0xD6);
+    if (!play && (hov || held)) fill = UI_RGBA(0x22, 0x31, 0x32, 0xF2);
+    ImU32 border = play ? UI_RGBA(0xFF, 0xF2, 0xCC, 0x24) : kind == 2 ? UI_RGBA(0xBC, 0xB0, 0x89, 0x34) : UI_RGBA(0x9E, 0xAE, 0xA8, 0x1E);
     dl->AddRectFilled(a, b, alpha(fill, al), r);
     dl->AddRect(a, b, alpha(border, al), r, 0, fmaxf(1, k));
     float cy = (a.y + b.y) * 0.5f, x = a.x + padx;
-    sicon(dl, ic, ImVec2(x + isz * k * 0.5f, cy), isz, al);
+    sicon(dl, ic, ImVec2(x + isz * k * 0.5f, cy), isz, al * 0.88f);
     x += isz * k + gap;
     float ty = cy - th * 0.5f;
-    text(dl, nf, ImVec2(x, ty), alpha(play ? col::primary_text : UI_RGBA(0xE8, 0xE8, 0xD5, 0xFF), al), n);
+    text(dl, nf, ImVec2(x, ty), alpha(play ? col::primary_text : col::text_primary, al), n);
     {
         SizeOverride so(13);
         text(dl, F_SESSION, ImVec2(x, ty + nh + (play ? 3 : 4) * k),
-             alpha(play ? UI_RGBA(0x34, 0x47, 0x3B, 0xFF) : UI_RGBA(0xA5, 0xBB, 0xAF, 0xFF), al), d, tw, play ? 0 : 1.45f);
+             alpha(play ? UI_RGBA(0x28, 0x35, 0x32, 0xE0) : col::text_secondary, al), d, tw, play ? 0 : 1.45f);
     }
     // (the arrow: dark on the gold PLAY - the arrow's own tint, not the icon's - light on the others)
     icon(dl, I_ARROW_RIGHT, ImVec2(b.x - padx - (play ? 11 : 10) * k, cy), play ? 22 : 20,
@@ -2766,7 +2766,7 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 a = p, b(p.x + w, p.y + h);
-    dl->AddRectFilled(a, b, UI_RGBA(0x10, 0x28, 0x2B, 0xEF), 16 * k);
+    dl->AddRectFilled(a, b, UI_RGBA(0x11, 0x1B, 0x1E, 0xEA), 14 * k);
     ImGuiIO &io = ImGui::GetIO();
     double now = ImGui::GetTime();
     bool focus_in = false;
@@ -2800,21 +2800,21 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
     if (open) SDL_OpenURL(shown == BANNER ? "https://github.com/mamcjr/BOTWRecompAndroid" : (RELEASE_PAGE + upd).c_str());
     dl->PushClipRect(a, ImVec2(b.x, a.y + main_h), true);
     if (shown == BANNER) {
-        dl->AddRectFilled(a, ImVec2(b.x, a.y + img_h), UI_RGBA(0x10, 0x21, 0x26, 0xFF), 16 * k, ImDrawFlags_RoundCornersTop);
+        dl->AddRectFilled(a, ImVec2(b.x, a.y + img_h), UI_RGBA(0x0E, 0x17, 0x1A, 0xFF), 14 * k, ImDrawFlags_RoundCornersTop);
         float s = fminf(img_w / g_banner_w, img_h / g_banner_h), bw = g_banner_w * s, bh = g_banner_h * s;
         ImVec2 i0(a.x + (img_w - bw) * 0.5f, a.y + (img_h - bh) * 0.5f);
         dl->AddImage(BANNER_TEXID, i0, ImVec2(i0.x + bw, i0.y + bh));
         float y = a.y + img_h + 15 * k + (main_h - banner_h) * 0.5f;
         {
             SizeOverride so(13);
-            text(dl, F_SESSION, ImVec2(a.x + 18 * k, y), UI_RGBA(0xB7, 0xC7, 0xB7, 0xFF), tr("Made with the community's support"));
+            text(dl, F_SESSION, ImVec2(a.x + 18 * k, y), col::text_secondary, tr("Made with the community's support"));
         }
         y += size(F_SESSION) * 1.2f + 7 * k;
         SizeOverride so(14);
         const char *cta = tr("See on GitHub");
         float cw = text_size(F_BUTTON, cta).x;
-        text(dl, F_BUTTON, ImVec2(a.x + 18 * k, y), col::gold, cta);
-        icon(dl, I_ARROW_OUT, ImVec2(a.x + 18 * k + cw + 8 * k + 9 * k, y + size(F_BUTTON) * 0.5f), 18);
+        text(dl, F_BUTTON, ImVec2(a.x + 18 * k, y), col::gold_text, cta);
+        icon(dl, I_ARROW_OUT, ImVec2(a.x + 18 * k + cw + 8 * k + 9 * k, y + size(F_BUTTON) * 0.5f), 18, col::gold_text);
     } else {
         float y = a.y + pad + (main_h - update_h) * 0.5f, x = a.x + pad, tw = w - 2 * pad;
         {
@@ -2823,13 +2823,13 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
         }
         y += 14 * k;
         y += text(dl, F_PROMO_TITLE, ImVec2(x, y), col::text_primary, title, tw, 1.2f, -0.4f) + 10 * k;
-        y += text(dl, F_HELP, ImVec2(x, y), UI_RGBA(0xB7, 0xC7, 0xB7, 0xFF), body, tw, 1.5f) + 16 * k;
-        dl->AddLine(ImVec2(x, y), ImVec2(x + tw, y), UI_RGBA(0xA8, 0xB9, 0xA5, 0x30), fmaxf(1, k));
+        y += text(dl, F_HELP, ImVec2(x, y), col::text_secondary, body, tw, 1.5f) + 16 * k;
+        dl->AddLine(ImVec2(x, y), ImVec2(x + tw, y), col::row_divider, fmaxf(1, k));
         SizeOverride so(14);
         const char *cta = tr("See the update on GitHub");
         float cy = y + 15 * k + (48 * k - 15 * k) * 0.5f;
-        text(dl, F_BUTTON, ImVec2(x, cy - size(F_BUTTON) * 0.5f), col::gold, cta);
-        icon(dl, I_ARROW_OUT, ImVec2(x + tw - 9 * k, cy), 18);
+        text(dl, F_BUTTON, ImVec2(x, cy - size(F_BUTTON) * 0.5f), col::gold_text, cta);
+        icon(dl, I_ARROW_OUT, ImVec2(x + tw - 9 * k, cy), 18, col::gold_text);
     }
     dl->PopClipRect();
     if (sfoc) focus_ring(dl, ImVec2(a.x + 7.5f * k, a.y + 7.5f * k), ImVec2(b.x - 7.5f * k, a.y + main_h - 7.5f * k), 12 * k);
@@ -2862,7 +2862,7 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
             if (nav_button("##dot", ImVec2(x, ny + 2 * k), 44 * k) && i != idx) step = i - idx;
             ImGui::PopID();
             dl->AddCircleFilled(ImVec2(x + 21.5f * k, ny + 24 * k), 3.5f * k,
-                                i == idx ? UI_RGBA(0xDF, 0xC9, 0x8A, 0xFF) : UI_RGBA(0x82, 0x9B, 0x8B, 0x66), 12);
+                                i == idx ? col::gold_text : UI_RGBA(0x78, 0x8A, 0x82, 0x55), 12);
             x += 44 * k;
         }
         x += gap;
@@ -2870,13 +2870,13 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
         {
             SizeOverride so(12);
             float tw = text_size(F_BUTTON, pl).x;
-            text(dl, F_BUTTON, ImVec2(x + (pw - tw) * 0.5f, ny + 24 * k - size(F_BUTTON) * 0.5f), UI_RGBA(0xD8, 0xC9, 0x95, 0xFF), pl);
+            text(dl, F_BUTTON, ImVec2(x + (pw - tw) * 0.5f, ny + 24 * k - size(F_BUTTON) * 0.5f), col::text_secondary, pl);
         }
         x = b.x - 8 * k - 48 * k;
         if (nav_button("##next", ImVec2(x, ny), 48 * k)) step = 1;
         icon(dl, I_ARROW_RIGHT, ImVec2(x + 24 * k, ny + 24 * k), 18);
     }
-    dl->AddRect(a, b, UI_RGBA(0xC7, 0xC6, 0xA6, 0x38), 16 * k, 0, fmaxf(1, k));
+    dl->AddRect(a, b, col::panel_border, 14 * k, 0, fmaxf(1, k));
     ImGui::PopItemFlag();
     ImGui::PopID();
     // the timer: one, 5 s from the last change; it doesn't run while waiting (it starts over when it may again)
@@ -2894,14 +2894,14 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     {   // the art, then home.css's gradients: one from the bottom (header / footer), one from the left (the actions)
         ImDrawList *bg = ImGui::GetBackgroundDrawList();
         background_art(bg, ImVec2(0, 0), ds);
-        const struct { float at; ImU32 c; } v[] = {{0, UI_RGBA(0x0B, 0x20, 0x27, 0xEF)}, {0.35f, UI_RGBA(0x0E, 0x22, 0x25, 0x42)},
-                                                   {0.75f, UI_RGBA(0x0A, 0x1B, 0x24, 0x40)}, {1, UI_RGBA(0x10, 0x21, 0x2B, 0xC2)}};
+        const struct { float at; ImU32 c; } v[] = {{0, UI_RGBA(0x0B, 0x13, 0x16, 0xF5)}, {0.35f, UI_RGBA(0x0D, 0x17, 0x1A, 0x7A)},
+                                                   {0.75f, UI_RGBA(0x0D, 0x16, 0x1A, 0x70)}, {1, UI_RGBA(0x0E, 0x17, 0x1B, 0xD8)}};
         for (int i = 0; i < 3; i++) {  // (0deg: from the bottom up)
             float y0 = ds.y * (1 - v[i + 1].at), y1 = ds.y * (1 - v[i].at);
             bg->AddRectFilledMultiColor(ImVec2(0, y0), ImVec2(ds.x, y1), v[i + 1].c, v[i + 1].c, v[i].c, v[i].c);
         }
-        const struct { float at; ImU32 c; } hz[] = {{0, UI_RGBA(0x0A, 0x1A, 0x20, 0xF5)}, {0.31f, UI_RGBA(0x0C, 0x20, 0x26, 0xE8)},
-                                                    {0.64f, UI_RGBA(0x10, 0x26, 0x2A, 0x73)}, {1, UI_RGBA(0x11, 0x2C, 0x32, 0x2B)}};
+        const struct { float at; ImU32 c; } hz[] = {{0, UI_RGBA(0x0B, 0x13, 0x16, 0xF7)}, {0.34f, UI_RGBA(0x0E, 0x18, 0x1B, 0xEE)},
+                                                    {0.68f, UI_RGBA(0x0F, 0x19, 0x1C, 0xA8)}, {1, UI_RGBA(0x10, 0x1B, 0x1E, 0x7C)}};
         for (int i = 0; i < 3; i++)
             bg->AddRectFilledMultiColor(ImVec2(ds.x * hz[i].at, 0), ImVec2(ds.x * hz[i + 1].at, ds.y), hz[i].c, hz[i + 1].c,
                                         hz[i + 1].c, hz[i].c);
@@ -2926,9 +2926,9 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     float hx = 22 * k, hy = (low ? 16 : 26) * k, mark = 43 * k;
     {
         ImVec2 m0(A.x + hx, A.y + hy);
-        dl->AddRectFilled(m0, ImVec2(m0.x + mark, m0.y + mark), UI_RGBA(0x11, 0x28, 0x31, 0x66), 12 * k);
-        dl->AddRect(m0, ImVec2(m0.x + mark, m0.y + mark), UI_RGBA(0xC4, 0xAC, 0x66, 0x55), 12 * k, 0, fmaxf(1, k));
-        icon(dl, I_CREST, ImVec2(m0.x + mark * 0.5f, m0.y + mark * 0.5f), 25);
+        dl->AddRectFilled(m0, ImVec2(m0.x + mark, m0.y + mark), col::crest_fill, 11 * k);
+        dl->AddRect(m0, ImVec2(m0.x + mark, m0.y + mark), col::crest_border, 11 * k, 0, fmaxf(1, k));
+        icon(dl, I_CREST, ImVec2(m0.x + mark * 0.5f, m0.y + mark * 0.5f), 24, col::gold_text);
         float tx = m0.x + mark + 13 * k, l1 = size(F_BRAND), l2;
         {
             SizeOverride so(9);
@@ -2939,10 +2939,10 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         text(dl, F_BRAND, ImVec2(tx, ty), col::text_primary, "BOTW", 0, 0, -0.4f);
         {
             SizeOverride so(21);
-            text(dl, F_VALUE, ImVec2(tx + bw, ty), UI_RGBA(0xD0, 0xD9, 0xCD, 0xFF), "Recomp", 0, 0, -0.4f);
+            text(dl, F_VALUE, ImVec2(tx + bw, ty), UI_RGBA(0xC6, 0xCE, 0xC6, 0xFF), "Recomp", 0, 0, -0.4f);
         }
         SizeOverride so(9);
-        text(dl, F_BADGE, ImVec2(tx, ty + l1 + 7 * k), UI_RGBA(0xC3, 0xCB, 0xB4, 0xFF), "ANDROID", 0, 0, 4.4f);
+        text(dl, F_BADGE, ImVec2(tx, ty + l1 + 7 * k), col::app_label, "ANDROID", 0, 0, 4.4f);
     }
     std::string ver = app_version();
     if (ver.find("beta") != std::string::npos) {
@@ -2950,9 +2950,9 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         const char *t = "BETA";
         ImVec2 ts = text_size(F_BADGE, t, 0, 0, 1.8f);
         ImVec2 b1(B.x - hx, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
-        dl->AddRectFilled(b0, b1, UI_RGBA(0x15, 0x2C, 0x35, 0x4D), 6 * k);
-        dl->AddRect(b0, b1, UI_RGBA(0xE4, 0xCC, 0x89, 0x45), 6 * k, 0, fmaxf(1, k));
-        text(dl, F_BADGE, ImVec2(b0.x + 12 * k, b0.y + 7 * k), UI_RGBA(0xEA, 0xD8, 0xA1, 0xFF), t, 0, 0, 1.8f);
+        dl->AddRectFilled(b0, b1, col::tag_fill, 6 * k);
+        dl->AddRect(b0, b1, col::tag_border, 6 * k, 0, fmaxf(1, k));
+        text(dl, F_BADGE, ImVec2(b0.x + 12 * k, b0.y + 7 * k), col::gold_text, t, 0, 0, 1.8f);
     }
     float head_h = 2 * hy + mark;
 
@@ -2965,22 +2965,22 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     bool ready = status.empty();
     int state = busy ? 2 : ready ? 0 : failed ? 3 : 1;  // ready, missing, preparing, failed
     {
-        dl->AddRectFilled(ImVec2(0, foot_y), ImVec2(ds.x, ds.y), UI_RGBA(0x0E, 0x24, 0x2B, 0xD9));
-        dl->AddLine(ImVec2(0, foot_y), ImVec2(ds.x, foot_y), UI_RGBA(0xBD, 0xC8, 0xAC, 0x22), fmaxf(1, k));
+        dl->AddRectFilled(ImVec2(0, foot_y), ImVec2(ds.x, ds.y), alpha(col::footer_fill, 0.90f));
+        dl->AddLine(ImVec2(0, foot_y), ImVec2(ds.x, foot_y), col::header_border, fmaxf(1, k));
         float x = A.x + 22 * k, cy = foot_y + foot_h * 0.5f;
-        dl->AddCircleFilled(ImVec2(x + 3 * k, cy), 3 * k, state == 0 ? UI_RGBA(0xA5, 0xC4, 0x9B, 0xFF) : state == 3 ? UI_RGBA(0xDF, 0x9E, 0x88, 0xFF)
-                                                                                                 : UI_RGBA(0xD4, 0xBB, 0x76, 0xFF), 12);
+        dl->AddCircleFilled(ImVec2(x + 3 * k, cy), 3 * k, state == 0 ? col::status_online : state == 3 ? col::error_text
+                                                                                                 : col::status_connecting, 12);
         x += 6 * k + 9 * k;
         const char *inst = tr(state == 0 ? "Installation ready" : state == 1 ? "Game files not set up"
                               : state == 2 ? "Setting up the game files" : "Check the game files");
-        text(dl, F_APP, ImVec2(x, cy - size(F_APP) * 0.5f), UI_RGBA(0xB1, 0xC3, 0xB6, 0xFF), inst);
+        text(dl, F_APP, ImVec2(x, cy - size(F_APP) * 0.5f), col::text_secondary, inst);
         x += text_size(F_APP, inst).x + 15 * k;
-        dl->AddLine(ImVec2(x, cy - 6.5f * k), ImVec2(x, cy + 6.5f * k), UI_RGBA(0xA6, 0xB9, 0xA5, 0x33), fmaxf(1, k));
+        dl->AddLine(ImVec2(x, cy - 6.5f * k), ImVec2(x, cy + 6.5f * k), col::row_divider, fmaxf(1, k));
         x += 15 * k;
         char gv[64];
         if (ready) snprintf(gv, sizeof gv, tr("Game %s"), version_name(rt_game_version()));
         else snprintf(gv, sizeof gv, "%s", tr("Game not set up"));
-        text(dl, F_APP, ImVec2(x, cy - size(F_APP) * 0.5f), UI_RGBA(0xB1, 0xC3, 0xB6, 0xFF), gv);
+        text(dl, F_APP, ImVec2(x, cy - size(F_APP) * 0.5f), col::text_secondary, gv);
         // QUIT (asks first), its approved icon after it
         const char *q = tr("Quit");
         float qw;
@@ -2996,9 +2996,9 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         bool qf = nav_focused();
         {
             SizeOverride so(14);
-            text(dl, F_SESSION, ImVec2(q0.x + 4 * k, cy - size(F_SESSION) * 0.5f), UI_RGBA(0xC6, 0xD0, 0xB9, 0xFF), q);
+            text(dl, F_SESSION, ImVec2(q0.x + 4 * k, cy - size(F_SESSION) * 0.5f), col::text_secondary, q);
         }
-        sicon(dl, S_EXIT, ImVec2(q0.x + qw - 4 * k - 12 * k, cy), 24);
+        sicon(dl, S_EXIT, ImVec2(q0.x + qw - 4 * k - 12 * k, cy), 24, 0.80f);
         if (qf) focus_ring(dl, q0, ImVec2(q0.x + qw, q0.y + 48 * k), 8 * k);
         if (!ver.empty()) {
             char vl_b[96];
@@ -3006,7 +3006,7 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
             std::string vl = vl_b;
             SizeOverride so(11);
             float vw = text_size(F_APP, vl.c_str()).x;
-            text(dl, F_APP, ImVec2(q0.x - 24 * k - vw, cy - size(F_APP) * 0.5f), UI_RGBA(0x8E, 0xA7, 0x9A, 0xFF), vl.c_str());
+            text(dl, F_APP, ImVec2(q0.x - 24 * k - vw, cy - size(F_APP) * 0.5f), col::footer_note, vl.c_str());
         }
         if (confirm("##quit_app", "Close the app?", "BOTWRecompAndroid closes. Your saves stay as they are.", "Close") == 1) exit(0);
     }
@@ -3039,18 +3039,18 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     float acts_h = 77 * k + 10 * k + 72 * k + (setup_shown ? 10 * k + 72 * k : 0);
     float hero_h = eyebrow_h + title_h + intro_h + status_h + acts_h + 3 * k;
     float y = c0.y + fmaxf(0, (ch - hero_h) * 0.5f), x = c0.x;
-    {   // THE LEGEND OF ZELDA, with a short line before it
+    {   // THE LEGEND OF ZELDA
         SizeOverride so(12);
-        dl->AddLine(ImVec2(x, y + size(F_TAB) * 0.5f), ImVec2(x + 27 * k, y + size(F_TAB) * 0.5f), UI_RGBA(0xD1, 0xC1, 0x8D, 0xFF), fmaxf(1, k));
-        text(dl, F_TAB, ImVec2(x + 39 * k, y), UI_RGBA(0xD1, 0xC1, 0x8D, 0xFF), "THE LEGEND OF ZELDA", 0, 0, 3.4f);
+        dl->AddLine(ImVec2(x, y + size(F_TAB) * 0.5f), ImVec2(x + 22 * k, y + size(F_TAB) * 0.5f), alpha(col::gold_text, 0.70f), fmaxf(1, k));
+        text(dl, F_TAB, ImVec2(x + 32 * k, y), alpha(col::gold_text, 0.85f), "THE LEGEND OF ZELDA", 0, 0, 3.0f);
         y += size(F_TAB) + 13 * k;
     }
     {
         SizeOverride so(hero_size);
-        y += text(dl, F_HERO, ImVec2(x, y), UI_RGBA(0xF0, 0xED, 0xDB, 0xFF), "Breath of\nthe Wild", 0, 0.98f, -2.3f);
+        y += text(dl, F_HERO, ImVec2(x, y), col::text_primary, "Breath of\nthe Wild", 0, 0.98f, -2.3f);
     }
     y += (low ? 12 : 17) * k;
-    y += text(dl, F_VALUE, ImVec2(x, y), UI_RGBA(0xB5, 0xC5, 0xB9, 0xFF), tr("Hyrule in the palm of your hand."), hero_w, 1.5f);
+    y += text(dl, F_VALUE, ImVec2(x, y), col::text_secondary, tr("Hyrule in the palm of your hand."), hero_w, 1.5f);
     y += (low ? 12 : 22) * k;
     {   // the installation's state: ready, what's missing, setting up (a pulsing dot), the failure
         bool dlc = state == 0 && dlc_mixed_in(g_root);  // (#632)
@@ -3112,14 +3112,6 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
                 float py = fmaxf(c0.y, c0.y + ch - 8 * k - cap_h - (cap_h > 0 ? 32 * k : 0) - ph);
                 home_carousel(ImVec2(c0.x + cw - pw, py), pw, false, &ph);
                 left_bottom = fmaxf(left_bottom, py + ph);
-            }
-            if (!low) {  // (decorative: dropped first on a low screen)
-                SizeOverride so(9);
-                const char *cap = tr("EXPLORE. DISCOVER. ADVENTURE.");
-                float tw = text_size(F_SESSION, cap, 0, 0, 2.2f).x, cy = c0.y + ch - 8 * k - size(F_SESSION) * 0.5f;
-                text(dl, F_SESSION, ImVec2(c0.x + cw - tw, cy - size(F_SESSION) * 0.5f), UI_RGBA(0xE2, 0xE2, 0xCA, 0x9C), cap, 0, 0, 2.2f);
-                dl->AddLine(ImVec2(c0.x + cw - tw - 13 * k - 42 * k, cy), ImVec2(c0.x + cw - tw - 13 * k, cy), UI_RGBA(0xD1, 0xC1, 0x8D, 0x88),
-                            fmaxf(1, k));
             }
         }
     }
