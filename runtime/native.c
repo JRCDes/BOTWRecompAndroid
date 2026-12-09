@@ -559,7 +559,8 @@ static int trace_output160_load(Cpu *c) { trace_output160(c->x[20], c->x[24], c-
 // Durability probe (1.9.0, temporary): the weapon's "copy its life into the pouch" function (0x70007a9d38) and
 // uking::ui::PauseMenuDataMgr's setEquippedWeaponValue (0x7000d93cb8: w1 the value, w2 the type) log who called
 // them, each caller once (logcat "[durability-probe]"): the code that takes durability off a weapon is one of them.
-static void durability_probe(const char *what, uint64_t lr, uint64_t self, int64_t value, int64_t type) {
+// (also called by the translated game code: tools/patches.py _durability_probe)
+void rt_durability_probe(const char *what, uint64_t lr, uint64_t self, int64_t value, int64_t type) {
     static uint64_t seen[64];
     static int nseen;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -572,9 +573,9 @@ static void durability_probe(const char *what, uint64_t lr, uint64_t self, int64
     if (fresh) LOG("[durability-probe] %s from %#llx self=%#llx value=%lld type=%lld\n", what, (unsigned long long)lr,
                    (unsigned long long)self, (long long)value, (long long)type);
 }
-static int probe_weapon_sync(Cpu *c) { durability_probe("weapon sync", c->x[30], c->x[0], -1, -1); return 0; }
+static int probe_weapon_sync(Cpu *c) { rt_durability_probe("weapon sync", c->x[30], c->x[0], -1, -1); return 0; }
 static int probe_equip_value(Cpu *c) {
-    durability_probe("set equipped value", c->x[30], c->x[0], (int32_t)c->x[1], (int32_t)c->x[2]);
+    rt_durability_probe("set equipped value", c->x[30], c->x[0], (int32_t)c->x[1], (int32_t)c->x[2]);
     return 0;
 }
 typedef struct { int version; uint64_t addr, alt; uint32_t word; int (*fn)(Cpu *); const char *what; } Fix;
