@@ -77,6 +77,7 @@ bool menu_text_field_active(void) { return g_text_busy.load(); }
 #ifdef __ANDROID__
 extern "C" bool touch_controls_visible(void);  // ui/touch_controls.mm
 extern "C" void touch_controls_draw(ImVec2 display, ImFont *font);
+extern "C" bool touch_companion_busy(void);
 #endif
 static void set_open(bool open);
 extern "C" int nfp_reader_state(void);  // (services/nfp.c: the game looks for an amiibo)
@@ -1534,7 +1535,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     // a second tap on the power - ui/touch_controls.mm - opens it on the amiibo picker)
     bool kbd = g_kbd.load() == 1;
 #ifdef __ANDROID__
-    bool touch = touch_controls_visible();
+    bool touch = touch_controls_visible() || touch_companion_busy();  // (the bottom screen's equip / rune presses)
 #else
     bool touch = false;
 #endif

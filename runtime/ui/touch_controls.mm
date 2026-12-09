@@ -1188,6 +1188,12 @@ extern "C" void touch_companion_activate_rune(void) {
     pthread_mutex_unlock(&t_lock);
 }
 
+// A companion action (bottom screen: equip, rune pick) is still pressing buttons: menu_render must keep calling
+// touch_controls_draw, which steps it, even with no overlay on screen (a controller in, the FPS counter off).
+extern "C" bool touch_companion_busy(void) {
+    return __atomic_load_n(&goal_btn_bit, __ATOMIC_RELAXED) >= 0 || __atomic_load_n(&rune_goal, __ATOMIC_RELAXED) >= 0;
+}
+
 extern "C" bool touch_companion_quick_wheel(int dir_kind, int steps) {
     if (dir_kind != 0 && dir_kind != 1) return false;
     uint64_t now = SDL_GetTicks();

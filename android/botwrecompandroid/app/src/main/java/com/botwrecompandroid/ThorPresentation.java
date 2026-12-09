@@ -52,7 +52,8 @@ import java.util.concurrent.Executors;
 /**
  * Sheikah Slate companion on a second screen (AYN Thor bottom 1240x1080 display), laid out like a console companion:
  * Home (round minimap + equipped gear), Map, Inventory and Status pages with a command bar along the bottom.
- * Hardware-accelerated with no software layers; bitmaps a frame may still draw are never recycled.
+ * Drawn in software (the app is not hardware-accelerated): the hardware renderer corrupted this screen's images
+ * (a grid of white dashes over icons and the map). Bitmaps a frame may still draw are never recycled.
  * FLAG_NOT_FOCUSABLE keeps controller focus on the game's display.
  */
 final class ThorPresentation implements DisplayManager.DisplayListener {
@@ -871,8 +872,12 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 c.restore();
                 c.drawCircle(cx, cy, radius, ringPaint);
             }
-            if (easing && isShown()) postInvalidateOnAnimation();
-            else lastFrameNs = 0;
+            if (easing && isShown()) {
+                if (c.isHardwareAccelerated()) postInvalidateOnAnimation();
+                else postInvalidateDelayed(33);  // (software drawing: ~30 fps is smooth and cheap)
+            } else {
+                lastFrameNs = 0;
+            }
         }
 
         private void drawWorld(Canvas c, float w, float h, float cx, float cy) {
