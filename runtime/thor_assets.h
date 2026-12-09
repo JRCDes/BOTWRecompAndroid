@@ -36,6 +36,9 @@ bool thor_decode_map_tile_reveal(int col, int row, int max_dim, int reveal, int 
 // Shrine and place names from StaticMsg/Dungeon.msbt and StaticMsg/LocationMarker.msbt ("Dungeon000" -> shrine).
 bool thor_lookup_place_name(const char *label, char *out, size_t out_cap);
 
+// A weapon's, bow's or shield's durability when new (ActorInfo generalLife), or -1 when unknown.
+int thor_item_max_life(const char *actor);
+
 // Short description of which game files the companion reads (last path parts only).
 void thor_rom_source(char *out, size_t cap);
 

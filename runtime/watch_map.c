@@ -488,6 +488,61 @@ static int read_towers_safe(void) {
     return -1;
 }
 
+// The player's pins (5) and stamps (100) as the map keeps them, in the same world-map object as the revealed mask:
+// count/capacity and a pointer array at +0x658/+0x660 (pins) and +0x610/+0x618 (stamps); each marker object has its
+// kind at +0x1C, x/y/z at +0x28, and bit 4 of +0x3C set while it is placed. Exact-build vtables guard every read.
+// Writes "[[kind,x,z],...]" into out; false when it doesn't look right.
+static bool read_map_markers_safe(char *out, size_t cap) {
+    uint64_t root = 0, vt_off = 0, pin_vt = 0, stamp_vt = 0;
+    if (g_game_version == 190) root = 0x1e17ef8ull, vt_off = 0x1cdd6c8ull, pin_vt = 0x1cdd438ull, stamp_vt = 0x1cdd340ull;
+    else if (g_game_version == 160) root = 0x2ca63b0ull, vt_off = 0x2b86848ull, pin_vt = 0x2b866b0ull, stamp_vt = 0x2b874f0ull;
+    else return false;
+    uint64_t obj = 0, vt = 0;
+    if (!read_ptr(MAIN_BASE + root, &obj) || (obj & 7u) || !read_guest(obj, &vt, 8) || vt != MAIN_BASE + vt_off) return false;
+    size_t o = 0;
+    o += (size_t)snprintf(out + o, cap - o, "[");
+    int written = 0;
+    for (int group = 0; group < 2; group++) {
+        int32_t count = 0, capn = 0;
+        uint64_t arr = 0;
+        uint32_t cnt_off = group == 0 ? 0x658 : 0x610;
+        int want = group == 0 ? 5 : 100;
+        if (!read_guest(obj + cnt_off, &count, 4) || !read_guest(obj + cnt_off + 4, &capn, 4) || count != want || capn != want ||
+            !read_ptr(obj + cnt_off + 8, &arr) || (arr & 7u))
+            return false;
+        for (int i = 0; i < want; i++) {
+            uint64_t m = 0, mvt = 0;
+            int32_t kind = 0;
+            uint32_t flags = 0;
+            float xyz[3];
+            if (!read_ptr(arr + (uint64_t)i * 8, &m) || (m & 7u) || !read_guest(m, &mvt, 8) ||
+                mvt != MAIN_BASE + (group == 0 ? pin_vt : stamp_vt) || !read_guest(m + 0x1C, &kind, 4) ||
+                !read_guest(m + 0x3C, &flags, 4) || !read_guest(m + 0x28, xyz, sizeof xyz))
+                return false;
+            if (!(flags & 16u)) continue;
+            if (!isfinite(xyz[0]) || !isfinite(xyz[2]) || fabsf(xyz[0]) > 6000.f || fabsf(xyz[2]) > 5000.f) continue;
+            if (group == 0 ? (kind != 37 + i) : (kind < 27 || kind > 35)) continue;
+            if (o + 48 >= cap) break;
+            o += (size_t)snprintf(out + o, cap - o, "%s[%d,%.0f,%.0f]", written ? "," : "", (int)kind, xyz[0], xyz[2]);
+            written++;
+        }
+    }
+    snprintf(out + o, cap - o, "]");
+    return true;
+}
+
+// Hearts in quarter-heart units: current (actor+0x848), maximum including temporary yellow hearts (actor+0x1868) and
+// the red containers (PlayerInfo+0xA0). Read only; anything implausible returns false.
+static bool read_hearts_safe(uint64_t info, uint64_t actor, int *life, int *max_life, int *base) {
+    int32_t l = 0, m = 0, b = 0;
+    if (!info || !actor || !read_guest(actor + 0x848, &l, 4) || !read_guest(actor + 0x1868, &m, 4) ||
+        !read_guest(info + 0xA0, &b, 4))
+        return false;
+    if (b <= 0 || b % 4 || b > 120 || m < b || m > b + 120 || l < 0 || l > m) return false;
+    *life = l, *max_life = m, *base = b;
+    return true;
+}
+
 // The map screen's own record of revealed tower regions: a 15-bit mask (bit i = MapTower_(i+1)) kept in the
 // world-map object, which is what the game itself uses to pick the fogged or revealed map art.
 // Exact-build addresses; anything that does not look right returns -1.
@@ -620,6 +675,18 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
             }
         }
     }
+    char marks[4600] = "[]";
+    int life = -1, life_max = -1, life_base = -1;
+    if (in_game && have_world) {
+        if (!read_map_markers_safe(marks, sizeof marks)) snprintf(marks, sizeof marks, "[]");
+        if (!read_hearts_safe(info, actor, &life, &life_max, &life_base)) life = life_max = life_base = -1;
+    }
+    int eq_max[4] = {-1, -1, -1, -1};
+    for (int i = 0; i < 3; i++)
+        if (eq[i][0]) {
+            int lf = thor_item_max_life(eq[i]);
+            if (lf > 0) eq_max[i] = lf * 100;
+        }
     char place[160] = "", place_esc[256] = "";
     if (in_game && have_world) {
         place_label(map, place, sizeof place);
@@ -632,7 +699,7 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
              thor_map_has_reveal_variants() ? "fog variants" : "plain + overlay", names_diag, src_diag);
     json_escape(diag, diag_esc, sizeof diag_esc);
 
-    char out[4608];
+    char out[10240];
     snprintf(out, sizeof out,
         "{\"inGame\":%s,\"gameVersion\":%d,\"fps\":%.1f,\"gpuMs\":%.2f,\"gpu\":\"%s\","
         "\"fpsMode\":%d,\"fpsNow\":%d,\"showFps\":%s,\"shadows\":%s,\"thermalCap\":%s,\"dualScreen\":%d,"
@@ -642,7 +709,8 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         "\"rune\":%d,\"sword\":\"%s\",\"bow\":\"%s\",\"shield\":\"%s\",\"arrows\":\"%s\","
         "\"swordA\":\"%s\",\"bowA\":\"%s\",\"shieldA\":\"%s\",\"arrowsA\":\"%s\","
         "\"swordV\":%d,\"bowV\":%d,\"shieldV\":%d,\"arrowsV\":%d,"
-        "\"lit\":%d,\"towerSrc\":\"%s\",\"place\":\"%s\",\"diag\":\"%s\"}",
+        "\"lit\":%d,\"towerSrc\":\"%s\",\"place\":\"%s\",\"diag\":\"%s\","
+        "\"swordM\":%d,\"bowM\":%d,\"shieldM\":%d,\"life\":%d,\"lifeMax\":%d,\"lifeBase\":%d,\"marks\":%s}",
         in_game ? "true" : "false", g_game_version, cached_fps, vk_frame_gpu_ms(), gpu_esc,
         g_settings.fps_mode, fps_mode_now(), g_settings.show_fps ? "true" : "false",
         g_settings.shadows ? "true" : "false", g_settings.thermal_cap ? "true" : "false", g_settings.dual_screen,
@@ -651,7 +719,8 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         have_world ? "true" : "false", map, pos[0], pos[1], pos[2], heading, towers,
         rune, eq_esc[0], eq_esc[1], eq_esc[2], eq_esc[3],
         eq[0], eq[1], eq[2], eq[3], eq_val[0], eq_val[1], eq_val[2], eq_val[3],
-        lit, tower_src, place_esc, diag_esc);
+        lit, tower_src, place_esc, diag_esc,
+        eq_max[0], eq_max[1], eq_max[2], life, life_max, life_base, marks);
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -849,9 +918,14 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeInve
             thor_lookup_item_name(e.actor, disp, sizeof disp);
             json_escape(e.actor, a_esc, sizeof a_esc);
             json_escape(disp, n_esc, sizeof n_esc);
+            int max_v = -1;
+            if (e.type == 0 || e.type == 1 || e.type == 3) {
+                int life = thor_item_max_life(e.actor);
+                if (life > 0) max_v = life * 100;
+            }
             int w = snprintf(items_buf + items_used, 64000 - (size_t)items_used,
-                             "%s{\"s\":%d,\"t\":%d,\"u\":%d,\"v\":%d,\"eq\":%s,\"a\":\"%s\",\"n\":\"%s\"}",
-                             count ? "," : "", e.slot, e.type, e.use, e.value, e.equipped ? "true" : "false", a_esc, n_esc);
+                             "%s{\"s\":%d,\"t\":%d,\"u\":%d,\"v\":%d,\"m\":%d,\"eq\":%s,\"a\":\"%s\",\"n\":\"%s\"}",
+                             count ? "," : "", e.slot, e.type, e.use, e.value, max_v, e.equipped ? "true" : "false", a_esc, n_esc);
             if (w > 0 && (size_t)(items_used + w) < 64000) {
                 items_used += w;
                 count++;

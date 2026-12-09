@@ -385,6 +385,10 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private final Set<Integer> pendingTiles = Collections.synchronizedSet(new HashSet<>());
         private volatile boolean revealArt;
         private volatile boolean assetsProbed;
+        private volatile boolean variantMiss;   // a fog variant the romfs lacked: that tile fell back to plain art
+        private volatile boolean probing;
+        private long lastProbeMs;
+        private int[][] marks = new int[0][];   // {kind, x, z}: pins 37-41, stamps 27-35
         private volatile int tileMask = -1;  // reveal mask the current tiles were decoded for
         private volatile int tileGen;
         private volatile boolean destroyed;
@@ -484,6 +488,60 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             hiTiles.evictAll();
         }
 
+        /** Game files that weren't readable when this view was made (before boot): try the fog art again. */
+        void reprobeIfNeeded() {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (destroyed || probing || now - lastProbeMs < 10000) return;
+            if (revealArt && regionGrid != null) return;
+            lastProbeMs = now;
+            boolean hadArt = revealArt;
+            try {
+                tileExec.execute(() -> {
+                    probing = true;
+                    try {
+                        boolean art = nativeMapHasRevealArt();
+                        if (art && !hadArt) {
+                            revealArt = true;
+                            mainUi.post(() -> {
+                                tileMask = -2;  // force a new generation for the current mask
+                                onRevealMaskChanged(litMask);
+                            });
+                        }
+                        if (regionGrid == null) {
+                            int[] reg = nativeMapTowerRegions(REGION_DIM);
+                            if (reg != null && reg.length == REGION_DIM * REGION_DIM) {
+                                mainUi.post(() -> {
+                                    regionGrid = reg;
+                                    fogBuiltForMask = -2;
+                                    rebuildFogBitmap();
+                                    invalidate();
+                                });
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        probing = false;
+                    }
+                });
+            } catch (Throwable ignored) { }
+        }
+
+        void setMarks(JSONArray arr) {
+            int n = arr != null ? arr.length() : 0;
+            int[][] next = new int[n][];
+            int k = 0;
+            for (int i = 0; i < n; i++) {
+                JSONArray m = arr.optJSONArray(i);
+                if (m == null || m.length() < 3) continue;
+                next[k++] = new int[]{m.optInt(0), m.optInt(1), m.optInt(2)};
+            }
+            if (k != n) next = java.util.Arrays.copyOf(next, k);
+            if (!java.util.Arrays.deepEquals(next, marks)) {
+                marks = next;
+                invalidate();
+            }
+        }
+
         private void startAssetDecode() {
             tileExec.execute(() -> {
                 if (destroyed) return;
@@ -512,7 +570,10 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private int[] decodeTile(int col, int row, int px, int mask) {
             int[] raw = null;
             try {
-                if (revealArt && mask >= 0) raw = nativeMapTileReveal(col, row, px, mask);
+                if (revealArt && mask >= 0) {
+                    raw = nativeMapTileReveal(col, row, px, mask);
+                    if (raw == null) variantMiss = true;
+                }
                 if (raw == null) raw = nativeMapTile(col, row, px);
             } catch (Throwable t) {
                 raw = null;
@@ -916,7 +977,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
             // Our own veil only when the romfs has no fog variants of the map art.
             Bitmap fog = fogBitmap;
-            if (!revealArt && litMask >= 0 && litMask != 0x7FFF && regionGrid != null && fog != null) {
+            if ((!revealArt || variantMiss) && litMask >= 0 && litMask != 0x7FFF && regionGrid != null && fog != null) {
                 srcRect.set(0, 0, REGION_DIM, REGION_DIM);
                 dstRect.set(bx0, bz0, bx1, bz1);
                 c.drawBitmap(fog, srcRect, dstRect, fogPaint);
@@ -959,6 +1020,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     c.drawText(lm.name, lx, ly, labelPaint);
                 }
             }
+
+            if (inGame && worldReady) drawMarks(c, w, h, cx, cy, scale);
 
             if (!inGame || !worldReady) {
                 c.drawText(inGame ? "Waiting for Hyrule..." : "Start the game to see the map", cx, cy, statusPaint);
@@ -1010,6 +1073,92 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             c.restore();
         }
 
+        private final Paint markFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint markEdge = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path markPath = new Path();
+        private static final int[] PIN_COLORS = {0xFFE5484D, 0xFFF5C542, 0xFF3E8BFF, 0xFF46C46A, 0xFFB36BFF};
+        private static final int[] STAMP_COLORS = {0xFFFFD24A, 0xFFFF6B8A, 0xFFE8E8E8, 0xFFD9A45B, 0xFF5FD7FF,
+                0xFF7BD66B, 0xFFB79CFF, 0xFFFF9A4A, 0xFF9FB4C8};
+
+        /** The player's pins (teardrops) and stamps (round badges with a simple mark of our own per kind). */
+        private void drawMarks(Canvas c, float w, float h, float cx, float cy, float scale) {
+            int[][] ms = marks;
+            if (ms.length == 0) return;
+            boolean field = "MainField".equals(mapName) || mapName.isEmpty();
+            if (!field) return;
+            float s = density * (circular ? 1.1f : 1f);
+            markEdge.setStyle(Paint.Style.STROKE);
+            markEdge.setStrokeWidth(2f * density);
+            markEdge.setColor(0xE6071019);
+            markFill.setStyle(Paint.Style.FILL);
+            for (int[] m : ms) {
+                float mx = cx + (m[1] - camX) * scale;
+                float mz = cy + (m[2] - camZ) * scale;
+                if (mx < -30 || mx > w + 30 || mz < -40 || mz > h + 30) continue;
+                int kind = m[0];
+                if (kind >= 37 && kind <= 41) {
+                    markFill.setColor(PIN_COLORS[kind - 37]);
+                    markPath.reset();
+                    float r = 7f * s;
+                    markPath.addCircle(mx, mz - 2.2f * r, r, Path.Direction.CW);
+                    markPath.moveTo(mx - r * 0.75f, mz - 1.7f * r);
+                    markPath.lineTo(mx, mz);
+                    markPath.lineTo(mx + r * 0.75f, mz - 1.7f * r);
+                    markPath.close();
+                    c.drawPath(markPath, markEdge);
+                    c.drawPath(markPath, markFill);
+                    markFill.setColor(0xFF071019);
+                    c.drawCircle(mx, mz - 2.2f * r, r * 0.35f, markFill);
+                } else if (kind >= 27 && kind <= 35) {
+                    int k = kind - 27;
+                    float r = 8f * s;
+                    markFill.setColor(0xE6101820);
+                    c.drawCircle(mx, mz, r, markFill);
+                    markEdge.setColor(STAMP_COLORS[k]);
+                    c.drawCircle(mx, mz, r, markEdge);
+                    markFill.setColor(STAMP_COLORS[k]);
+                    drawStampMark(c, k, mx, mz, r * 0.55f);
+                    markEdge.setColor(0xE6071019);
+                }
+            }
+        }
+
+        private void drawStampMark(Canvas c, int k, float x, float y, float r) {
+            markPath.reset();
+            switch (k % 5) {
+                case 0: {  // five-point star
+                    for (int i = 0; i < 10; i++) {
+                        double a = -Math.PI / 2 + i * Math.PI / 5;
+                        float rr = (i % 2 == 0) ? r : r * 0.45f;
+                        float px = x + (float) Math.cos(a) * rr, py = y + (float) Math.sin(a) * rr;
+                        if (i == 0) markPath.moveTo(px, py); else markPath.lineTo(px, py);
+                    }
+                    markPath.close();
+                    break;
+                }
+                case 1:  // diamond
+                    markPath.moveTo(x, y - r);
+                    markPath.lineTo(x + r, y);
+                    markPath.lineTo(x, y + r);
+                    markPath.lineTo(x - r, y);
+                    markPath.close();
+                    break;
+                case 2:  // triangle
+                    markPath.moveTo(x, y - r);
+                    markPath.lineTo(x + r, y + r * 0.8f);
+                    markPath.lineTo(x - r, y + r * 0.8f);
+                    markPath.close();
+                    break;
+                case 3:  // square
+                    markPath.addRect(x - r * 0.8f, y - r * 0.8f, x + r * 0.8f, y + r * 0.8f, Path.Direction.CW);
+                    break;
+                default:  // dot
+                    markPath.addCircle(x, y, r * 0.7f, Path.Direction.CW);
+                    break;
+            }
+            c.drawPath(markPath, markFill);
+        }
+
         private void drawDiamond(Canvas c, float cx, float cy, float r, Paint p) {
             towerPath.reset();
             towerPath.moveTo(cx, cy - r);
@@ -1023,6 +1172,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
     private static final class InvItem {
         final int slot, type, use, value;
+        int max = -1;  // durability when new (pouch units), -1 unknown
         final boolean equipped;
         final String actor, name;
 
@@ -1090,7 +1240,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private static final String PREFS = "botwrecomp_thor_slate_v3";
         private static final String KEY_PAGE = "active_page";
         private static final String[] INV_CATS = {"Weapons", "Bows", "Shields", "Armor", "Materials", "Food", "Key Items"};
-        private static final int PAGE_HOME = 0, PAGE_MAP = 1, PAGE_INV = 2, PAGE_STATUS = 3;
+        private static final int PAGE_HOME = 0, PAGE_MAP = 1, PAGE_INV = 2, PAGE_STATUS = 3, PAGE_HUD = 4;
 
         // Eden-style panel palette: near-black panels, warm cream italic type, blue selection bars.
         private static final int P_BG = 0xFF0B0E12;
@@ -1126,6 +1276,14 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private SheikahMapView miniMap;
         private GearTile tileShield, tileBow, tileArrows, tileWeapon;
         private TextView homePlace, homeSub, homeRune, homeTowers;
+        private RuneSymbol homeRuneSym, hudRuneSym;
+
+        // HUD page: everything the in-game HUD shows, on this screen
+        private LinearLayout pageHud;
+        private HeartsView hudHearts;
+        private SheikahMapView hudMap;
+        private GearTile hudWeapon, hudBow, hudShield, hudArrows;
+        private TextView hudPlace, hudInfo;
 
         // Map
         private FrameLayout pageMap;
@@ -1139,6 +1297,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private final TextView[] invCatBtns = new TextView[INV_CATS.length];
         private TextView invCatTitle, invStatusText, invDetailName, invDetailMeta, invDetailNote;
         private ImageView invDetailIcon;
+        private DurabilityBar invDetailBar;
         private TextView invActionBtn;
         private int activeInvCat = 0;
         private int invActiveRune = -1;
@@ -1167,7 +1326,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             super(outerContext, display);
             this.onDisableDual = onDisableDual;
             this.prefs = outerContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            this.activePage = Math.max(0, Math.min(3, prefs.getInt(KEY_PAGE, PAGE_HOME)));
+            this.activePage = Math.max(0, Math.min(4, prefs.getInt(KEY_PAGE, PAGE_HOME)));
         }
 
         private int dp(float v) {
@@ -1200,6 +1359,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             pageHost.addView(pageMap, matchParent());
             pageHost.addView(pageInv, matchParent());
             pageHost.addView(pageStatus, matchParent());
+            pageHud = buildHudPage();
+            pageHost.addView(pageHud, matchParent());
             rootLayout.addView(pageHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
             cmdBar = new LinearLayout(getContext());
@@ -1229,6 +1390,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             ui.removeCallbacksAndMessages(null);
             if (mapView != null) mapView.destroy();
             if (miniMap != null) miniMap.destroy();
+            if (hudMap != null) hudMap.destroy();
             stateExec.shutdownNow();
             invStateExec.shutdownNow();
             invIconExec.shutdownNow();
@@ -1273,14 +1435,9 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             plp.setMargins(0, dp(8), 0, dp(8));
             left.addView(placeBox, plp);
 
-            homeRune = makeText(15f, P_CREAM);
-            homeRune.setTypeface(faceItalic);
-            homeRune.setGravity(Gravity.CENTER);
-            homeRune.setMaxLines(2);
-            homeRune.setPadding(dp(6), dp(6), dp(6), dp(6));
-            styleBox(homeRune, P_PANEL, P_STROKE, dp(4));
-            homeRune.setOnClickListener(v -> openInventory(6));
-            left.addView(homeRune, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.9f));
+            homeRuneSym = new RuneSymbol(() -> openInventory(6));
+            homeRune = homeRuneSym.fallback;
+            left.addView(homeRuneSym.root, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.9f));
 
             // Center: round minimap
             FrameLayout center = new FrameLayout(getContext());
@@ -1306,6 +1463,222 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             page.addView(center, clp);
             page.addView(right, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.85f));
             return page;
+        }
+
+        /** Everything the in-game HUD shows: hearts, minimap with pins, equipped gear, rune, place and towers. */
+        private LinearLayout buildHudPage() {
+            LinearLayout page = new LinearLayout(getContext());
+            page.setOrientation(LinearLayout.VERTICAL);
+
+            hudHearts = new HeartsView(getContext());
+            page.addView(hudHearts, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+
+            LinearLayout body = new LinearLayout(getContext());
+            body.setOrientation(LinearLayout.HORIZONTAL);
+
+            LinearLayout left = new LinearLayout(getContext());
+            left.setOrientation(LinearLayout.VERTICAL);
+            hudWeapon = new GearTile("Weapon", () -> openInventory(0));
+            hudShield = new GearTile("Shield", () -> openInventory(2));
+            left.addView(hudWeapon.root, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            slp.topMargin = dp(8);
+            left.addView(hudShield.root, slp);
+
+            LinearLayout center = new LinearLayout(getContext());
+            center.setOrientation(LinearLayout.VERTICAL);
+            hudMap = new SheikahMapView(getContext(), true);
+            hudMap.setOnTap(() -> showPage(PAGE_MAP));
+            center.addView(hudMap, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            hudPlace = makeText(18f, P_CREAM);
+            hudPlace.setTypeface(faceItalic);
+            hudPlace.setGravity(Gravity.CENTER);
+            hudPlace.setMaxLines(1);
+            hudPlace.setEllipsize(TextUtils.TruncateAt.END);
+            center.addView(hudPlace, fillWidthMargin(0, dp(4), 0, 0));
+            hudInfo = makeText(14f, CYAN);
+            hudInfo.setTypeface(faceItalic);
+            hudInfo.setGravity(Gravity.CENTER);
+            hudInfo.setMaxLines(1);
+            center.addView(hudInfo, fillWidth());
+
+            LinearLayout right = new LinearLayout(getContext());
+            right.setOrientation(LinearLayout.VERTICAL);
+            hudBow = new GearTile("Bow", () -> openInventory(1));
+            hudArrows = new GearTile("Arrows", () -> openInventory(1));
+            hudRuneSym = new RuneSymbol(() -> openInventory(6));
+            right.addView(hudBow.root, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            alp.setMargins(0, dp(8), 0, dp(8));
+            right.addView(hudArrows.root, alp);
+            right.addView(hudRuneSym.root, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.8f));
+
+            body.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.8f));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2.2f);
+            clp.setMargins(dp(8), 0, dp(8), 0);
+            body.addView(center, clp);
+            body.addView(right, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.8f));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            blp.topMargin = dp(6);
+            page.addView(body, blp);
+            return page;
+        }
+
+        /**
+         * The equipped rune as its symbol: the rune's own icon from the player's game files (tried by its known actor
+         * names, then any key item in the pouch named after it). Until one decodes, the rune's name in text.
+         */
+        private final class RuneSymbol {
+            final FrameLayout root;
+            final ImageView icon;
+            final TextView fallback;
+            int shown = -2;
+
+            RuneSymbol(Runnable onClick) {
+                root = new FrameLayout(getContext());
+                root.setPadding(dp(6), dp(6), dp(6), dp(6));
+                styleBox(root, P_PANEL, P_STROKE, dp(4));
+                root.setOnClickListener(v -> onClick.run());
+                fallback = makeText(15f, P_CREAM);
+                fallback.setTypeface(faceItalic);
+                fallback.setGravity(Gravity.CENTER);
+                fallback.setMaxLines(2);
+                fallback.setAutoSizeTextTypeUniformWithConfiguration(9, 15, 1, TypedValue.COMPLEX_UNIT_SP);
+                root.addView(fallback, matchParent());
+                icon = new ImageView(getContext());
+                icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                root.addView(icon, matchParent());
+            }
+
+            void set(int rune, String name) {
+                setTextIfChanged(fallback, name == null ? "" : name);
+                if (rune == shown) return;
+                shown = rune;
+                icon.setImageDrawable(null);
+                fallback.setVisibility(View.VISIBLE);
+                if (rune < 0 || rune > 7) return;
+                Bitmap cached = runeIconCache[rune];
+                if (cached != null) {
+                    icon.setImageBitmap(cached);
+                    fallback.setVisibility(View.GONE);
+                    return;
+                }
+                loadRuneIcon(rune);
+            }
+        }
+
+        private static final String[][] RUNE_ACTORS = {
+                {"Obj_RemoteBomb"}, {"Obj_RemoteBombCube"}, {"Obj_Magnetglove", "Obj_Magnet"},
+                {"Obj_StopTimer"}, {"Obj_IceMaker"}, {"Obj_Camera"}, {"Obj_Motorcycle"}, {"Obj_Amiibo"}};
+        private static final String[] RUNE_KEYWORDS = {"RemoteBomb", "RemoteBombCube", "Magnet", "StopTimer", "IceMaker",
+                "Camera", "Motorcycle", "Amiibo"};
+        private final Bitmap[] runeIconCache = new Bitmap[8];
+        private final boolean[] runeIconTried = new boolean[8];
+
+        private void loadRuneIcon(int rune) {
+            if (runeIconTried[rune] || presStopped) return;
+            runeIconTried[rune] = true;
+            List<String> cands = new ArrayList<>(java.util.Arrays.asList(RUNE_ACTORS[rune]));
+            for (InvItem it : invItems) {
+                if (it.type == 9 && it.actor.contains(RUNE_KEYWORDS[rune]) && !cands.contains(it.actor)
+                        && !(rune == 0 && it.actor.contains("Cube")))
+                    cands.add(it.actor);
+            }
+            try {
+                invIconExec.execute(() -> {
+                    for (String a : cands) {
+                        try {
+                            int[] raw = nativeItemIcon(a);
+                            if (raw == null || raw.length < 3 || raw[0] <= 0 || raw[1] <= 0 || raw.length < 2 + raw[0] * raw[1])
+                                continue;
+                            final Bitmap bmp = Bitmap.createBitmap(raw, 2, raw[0], raw[0], raw[1], Bitmap.Config.ARGB_8888);
+                            ui.post(() -> {
+                                runeIconCache[rune] = bmp;
+                                for (RuneSymbol rs : new RuneSymbol[]{homeRuneSym, hudRuneSym}) {
+                                    if (rs != null && rs.shown == rune) {
+                                        rs.icon.setImageBitmap(bmp);
+                                        rs.fallback.setVisibility(View.GONE);
+                                    }
+                                }
+                            });
+                            return;
+                        } catch (Throwable ignored) { }
+                    }
+                    ui.postDelayed(() -> runeIconTried[rune] = false, 20000);  // the pouch may name it later
+                });
+            } catch (Throwable ignored) {
+                runeIconTried[rune] = false;
+            }
+        }
+
+        /** Hearts in quarters: red containers, then temporary yellow ones; empty containers dimmed. */
+        private final class HeartsView extends View {
+            private final Paint full = new Paint(Paint.ANTI_ALIAS_FLAG), empty = new Paint(Paint.ANTI_ALIAS_FLAG),
+                    yellow = new Paint(Paint.ANTI_ALIAS_FLAG), edge = new Paint(Paint.ANTI_ALIAS_FLAG),
+                    note = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Path heart = new Path();
+            private int life = -1, max = -1, base = -1;
+
+            HeartsView(Context c) {
+                super(c);
+                full.setColor(0xFFE5484D);
+                empty.setColor(0x33FFFFFF);
+                yellow.setColor(0xFFF5C542);
+                edge.setStyle(Paint.Style.STROKE);
+                edge.setStrokeWidth(1.5f * density);
+                edge.setColor(0xCC05080B);
+                note.setColor(TEXT_MUTED);
+                note.setTextSize(14f * density);
+                note.setTypeface(faceItalic);
+            }
+
+            void set(int l, int m, int b) {
+                if (l == life && m == max && b == base) return;
+                life = l;
+                max = m;
+                base = b;
+                invalidate();
+            }
+
+            @Override
+            protected void onDraw(Canvas c) {
+                float w = getWidth(), h = getHeight();
+                if (w <= 0 || h <= 0) return;
+                if (life < 0 || max <= 0) {
+                    c.drawText("Hearts unavailable", dp(6), h * 0.6f, note);
+                    return;
+                }
+                int containers = (max + 3) / 4;
+                int perRow = containers > 15 ? (containers + 1) / 2 : containers;
+                int rows = containers > perRow ? 2 : 1;
+                float size = Math.min(h / rows * 0.92f, (w - dp(8)) / Math.max(10, perRow) * 0.92f);
+                for (int i = 0; i < containers; i++) {
+                    int row = i / perRow, col = i % perRow;
+                    float x = dp(4) + col * size * 1.06f, y = row * size * 1.02f + (h - rows * size * 1.02f) / 2f;
+                    int q = Math.max(0, Math.min(4, life - i * 4));
+                    boolean temp = i * 4 >= base;
+                    drawHeart(c, x, y, size, q, temp);
+                }
+            }
+
+            private void drawHeart(Canvas c, float x, float y, float s, int quarters, boolean temp) {
+                heart.reset();
+                float cx = x + s / 2f, top = y + s * 0.28f;
+                heart.moveTo(cx, y + s * 0.92f);
+                heart.cubicTo(x - s * 0.05f, y + s * 0.55f, x + s * 0.05f, y + s * 0.02f, cx, top);
+                heart.cubicTo(x + s * 0.95f, y + s * 0.02f, x + s * 1.05f, y + s * 0.55f, cx, y + s * 0.92f);
+                heart.close();
+                c.drawPath(heart, empty);
+                if (quarters > 0) {
+                    c.save();
+                    c.clipPath(heart);
+                    // quarters fill clockwise from the top: a pie slice of the heart's box
+                    RectF box = new RectF(x - s * 0.2f, y - s * 0.2f, x + s * 1.2f, y + s * 1.2f);
+                    c.drawArc(box, -90f, 90f * quarters, true, temp ? yellow : full);
+                    c.restore();
+                }
+                c.drawPath(heart, edge);
+            }
         }
 
         private FrameLayout buildMapPage() {
@@ -1345,7 +1718,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 TextView tab = makeText(14f, TEXT_MUTED);
                 tab.setTypeface(faceItalic);
                 tab.setGravity(Gravity.CENTER);
-                tab.setMaxLines(2);
+                tab.setText(INV_CATS[i]);
+                tab.setMaxLines(1);
                 tab.setPadding(dp(2), dp(6), dp(2), dp(6));
                 tab.setAutoSizeTextTypeUniformWithConfiguration(9, 15, 1, TypedValue.COMPLEX_UNIT_SP);
                 tab.setOnClickListener(v -> selectInvCategory(idx));
@@ -1404,6 +1778,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             invDetailMeta.setMaxLines(3);
             invDetailMeta.setEllipsize(TextUtils.TruncateAt.END);
             detail.addView(invDetailMeta, fillWidth());
+            invDetailBar = new DurabilityBar(getContext());
+            detail.addView(invDetailBar, fillWidthHeightMargin(dp(10), 0, dp(6), dp(8), 0));
             invDetailNote = makeText(13f, TEXT_MUTED);
             invDetailNote.setTypeface(faceItalic);
             invDetailNote.setMaxLines(3);
@@ -1510,6 +1886,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             pageMap.setVisibility(idx == PAGE_MAP ? View.VISIBLE : View.GONE);
             pageInv.setVisibility(idx == PAGE_INV ? View.VISIBLE : View.GONE);
             pageStatus.setVisibility(idx == PAGE_STATUS ? View.VISIBLE : View.GONE);
+            pageHud.setVisibility(idx == PAGE_HUD ? View.VISIBLE : View.GONE);
+            if (idx == PAGE_HUD && hudMap != null) hudMap.invalidate();
             buildCommandBar();
             if (idx == PAGE_MAP && mapView != null) {
                 mapView.invalidate();
@@ -1526,7 +1904,13 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 case PAGE_HOME:
                     addCmd(makeCmdButton("Inventory", () -> openInventory(activeInvCat)), 1f);
                     addCmd(makeCmdButton("Map", () -> showPage(PAGE_MAP)), 1f);
+                    addCmd(makeCmdButton("HUD", () -> showPage(PAGE_HUD)), 1f);
                     addCmd(makeCmdButton("Status", () -> showPage(PAGE_STATUS)), 1f);
+                    break;
+                case PAGE_HUD:
+                    addCmd(makeCmdButton("Back", () -> showPage(PAGE_HOME)), 1f);
+                    addCmd(makeCmdButton("Map", () -> showPage(PAGE_MAP)), 1f);
+                    addCmd(makeCmdButton("Inventory", () -> openInventory(activeInvCat)), 1f);
                     break;
                 case PAGE_MAP: {
                     addCmd(makeCmdButton("Back", () -> showPage(PAGE_HOME)), 1f);
@@ -1606,10 +1990,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
 
         private String invBadgeText(InvItem it) {
-            if (it.type == 0 || it.type == 1 || it.type == 3) {
-                if (it.value <= 0) return "";
-                return String.valueOf(Math.max(1, (it.value + 50) / 100));
-            }
+            if (it.type == 0 || it.type == 1 || it.type == 3) return "";
             if (it.type == 2 || it.type == 7 || it.type == 8 || it.type == 9) {
                 if (it.value <= 1 && it.type != 2) return "";
                 return "x" + it.value;
@@ -1672,14 +2053,16 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject o = arr.optJSONObject(i);
                         if (o == null) continue;
-                        invItems.add(new InvItem(
+                        InvItem item = new InvItem(
                                 o.optInt("s", -1),
                                 o.optInt("t", -1),
                                 o.optInt("u", -1),
                                 o.optInt("v", 0),
                                 o.optBoolean("eq", false),
                                 o.optString("a", ""),
-                                o.optString("n", "")));
+                                o.optString("n", ""));
+                        item.max = o.optInt("m", -1);
+                        invItems.add(item);
                     }
                 }
                 if (!inGame) invStatusText.setText("Start the game to open the pouch");
@@ -1688,7 +2071,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 for (int c = 0; c < INV_CATS.length; c++) {
                     int cnt = 0;
                     for (InvItem it : invItems) if (itemMatchesCategory(it, c)) cnt++;
-                    setTextIfChanged(invCatBtns[c], cnt > 0 ? (INV_CATS[c] + "\n" + cnt) : INV_CATS[c]);
+                    setTextIfChanged(invCatBtns[c], INV_CATS[c]);
                 }
                 renderInventoryGrid();
             } catch (Throwable ignored) { }
@@ -1853,6 +2236,15 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                         Gravity.TOP | Gravity.START));
             }
 
+            if (it.type == 0 || it.type == 1 || it.type == 3) {
+                DurabilityBar bar = new DurabilityBar(getContext());
+                bar.set(it.value, it.max);
+                FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(6), Gravity.BOTTOM);
+                blp.setMargins(dp(4), 0, dp(4), dp(2));
+                cell.addView(bar, blp);
+            }
+
             String badge = invBadgeText(it);
             if (!badge.isEmpty()) {
                 TextView cnt = makeText(12f, 0xFFFFFFFF);
@@ -1922,11 +2314,10 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             setTextIfChanged(invDetailName, it.name);
             String badge = invBadgeText(it);
             String stat = "";
-            if (it.type == 0 || it.type == 1 || it.type == 3) {
-                stat = !badge.isEmpty() ? ("Durability " + badge) : "";
-            } else if (!badge.isEmpty()) {
-                stat = "Quantity " + badge.substring(1);
-            }
+            boolean gear = it.type == 0 || it.type == 1 || it.type == 3;
+            if (!gear && !badge.isEmpty()) stat = "Quantity " + badge.substring(1);
+            invDetailBar.setVisibility(gear ? View.VISIBLE : View.GONE);
+            if (gear) invDetailBar.set(it.value, it.max);
             String meta = invTypeLabel(it.type) + (it.equipped ? " · Equipped" : "") + (stat.isEmpty() ? "" : "\n" + stat);
             setTextIfChanged(invDetailMeta, meta);
             String hint = "";
@@ -2067,6 +2458,15 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
                 mapView.updateTelemetry(inGame, worldReady, map, x, z, h, hasH, lit);
                 miniMap.updateTelemetry(inGame, worldReady, map, x, z, h, hasH, lit);
+                hudMap.updateTelemetry(inGame, worldReady, map, x, z, h, hasH, lit);
+                JSONArray marks = st.optJSONArray("marks");
+                mapView.setMarks(marks);
+                miniMap.setMarks(marks);
+                hudMap.setMarks(marks);
+                mapView.reprobeIfNeeded();
+                miniMap.reprobeIfNeeded();
+                hudMap.reprobeIfNeeded();
+                hudHearts.set(st.optInt("life", -1), st.optInt("lifeMax", -1), st.optInt("lifeBase", -1));
                 updateMapFollowButton();
 
                 int litCount = lit >= 0 ? Integer.bitCount(lit & 0x7FFF) : -1;
@@ -2083,7 +2483,10 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     setTextIfChanged(statusWorldText, "Not in game yet");
                     setTextIfChanged(statusGearText, "Weapon: --\nBow: --\nShield: --\nArrows: --");
                     setTextIfChanged(statusRuneText, "Rune: --");
-                    setTextIfChanged(homeRune, "Rune\n--");
+                    homeRuneSym.set(-1, "--");
+                    hudRuneSym.set(-1, "--");
+                    setTextIfChanged(hudPlace, "Start the game");
+                    setTextIfChanged(hudInfo, "");
                     compass.setHeading(0, false);
                     clearGear();
                 } else if (!worldReady) {
@@ -2112,10 +2515,25 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                             displayGear(sw), displayGear(bw), displayGear(sh), displayGear(ar)));
                     String rn = runeName(st.optInt("rune", -1));
                     setTextIfChanged(statusRuneText, "Rune: " + rn);
-                    setTextIfChanged(homeRune, "Rune\n" + rn);
-                    tileWeapon.set(st.optString("swordA", ""), sw, durabilityText(st.optInt("swordV", -1)));
-                    tileBow.set(st.optString("bowA", ""), bw, durabilityText(st.optInt("bowV", -1)));
-                    tileShield.set(st.optString("shieldA", ""), sh, durabilityText(st.optInt("shieldV", -1)));
+                    int runeIdx = st.optInt("rune", -1);
+                    homeRuneSym.set(runeIdx, rn);
+                    hudRuneSym.set(runeIdx, rn);
+                    setTextIfChanged(hudPlace, placeName + (field && !near.isEmpty() ? "  ·  near " + near : ""));
+                    setTextIfChanged(hudInfo, towerStr + "  ·  Facing " + hdgCompact);
+                    hudWeapon.set(st.optString("swordA", ""), sw, "");
+                    hudWeapon.setDurability(st.optInt("swordV", -1), st.optInt("swordM", -1));
+                    hudBow.set(st.optString("bowA", ""), bw, "");
+                    hudBow.setDurability(st.optInt("bowV", -1), st.optInt("bowM", -1));
+                    hudShield.set(st.optString("shieldA", ""), sh, "");
+                    hudShield.setDurability(st.optInt("shieldV", -1), st.optInt("shieldM", -1));
+                    int hav = st.optInt("arrowsV", -1);
+                    hudArrows.set(st.optString("arrowsA", ""), ar, hav >= 0 ? String.valueOf(hav) : "");
+                    tileWeapon.set(st.optString("swordA", ""), sw, "");
+                    tileWeapon.setDurability(st.optInt("swordV", -1), st.optInt("swordM", -1));
+                    tileBow.set(st.optString("bowA", ""), bw, "");
+                    tileBow.setDurability(st.optInt("bowV", -1), st.optInt("bowM", -1));
+                    tileShield.set(st.optString("shieldA", ""), sh, "");
+                    tileShield.setDurability(st.optInt("shieldV", -1), st.optInt("shieldM", -1));
                     int av = st.optInt("arrowsV", -1);
                     tileArrows.set(st.optString("arrowsA", ""), ar, av >= 0 ? String.valueOf(av) : "");
                 }
@@ -2147,6 +2565,12 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
 
         private void clearGear() {
+            if (hudWeapon != null) {
+                hudWeapon.set("", "", "");
+                hudBow.set("", "", "");
+                hudShield.set("", "", "");
+                hudArrows.set("", "", "");
+            }
             tileWeapon.set("", "", "");
             tileBow.set("", "", "");
             tileShield.set("", "", "");
@@ -2184,12 +2608,70 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
         // ------------------------------------------------------------------ widgets
 
+        /**
+         * Durability meter: fill = current / when-new. Unknown maximum: the bar is drawn full-width at a neutral color
+         * with a notch, never a made-up fraction. Over the maximum (a "Durability up" bonus) it shows full.
+         */
+        private final class DurabilityBar extends View {
+            private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG), fg = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final RectF r = new RectF();
+            private int v = -1, max = -1;
+
+            DurabilityBar(Context c) {
+                super(c);
+                bg.setColor(0xCC05080B);
+            }
+
+            void set(int value, int maxValue) {
+                if (value == v && maxValue == max) return;
+                v = value;
+                max = maxValue;
+                invalidate();
+            }
+
+            @Override
+            protected void onDraw(Canvas c) {
+                float w = getWidth(), h = getHeight();
+                if (w <= 0 || h <= 0 || v < 0) return;
+                float rad = h / 2f;
+                r.set(0, 0, w, h);
+                c.drawRoundRect(r, rad, rad, bg);
+                float frac;
+                int color;
+                if (max > 0) {
+                    frac = Math.max(0f, Math.min(1f, v / (float) max));
+                    color = frac > 0.5f ? 0xFF5BD46A : frac > 0.25f ? 0xFFF2C14E : 0xFFE5484D;
+                } else {
+                    frac = v > 0 ? 1f : 0f;
+                    color = 0xFF8FA2B2;
+                }
+                if (frac <= 0f) return;
+                fg.setColor(color);
+                float inset = Math.max(1f, h * 0.18f);
+                r.set(inset, inset, inset + (w - 2 * inset) * frac, h - inset);
+                c.drawRoundRect(r, rad, rad, fg);
+            }
+        }
+
         /** Equipped-gear tile: icon, value (durability or count) and a name that wraps instead of being cut. */
         private final class GearTile {
             final FrameLayout root;
             final ImageView icon;
             final TextView value, name, fallback;
+            DurabilityBar meter;
             String actor = "";
+
+            /** Weapon / bow / shield: a durability meter instead of a number. */
+            void setDurability(int v, int max) {
+                if (v < 0 || actor.isEmpty()) {
+                    meter.setVisibility(View.GONE);
+                    return;
+                }
+                meter.setVisibility(View.VISIBLE);
+                meter.set(v, max);
+                setTextIfChanged(value, "");
+                value.setVisibility(View.GONE);
+            }
 
             GearTile(String label, Runnable onClick) {
                 root = new FrameLayout(getContext());
@@ -2235,7 +2717,10 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 name.setGravity(Gravity.CENTER);
                 name.setMaxLines(2);
                 name.setEllipsize(TextUtils.TruncateAt.END);
+                meter = new DurabilityBar(getContext());
+                meter.setVisibility(View.GONE);
                 bottom.addView(value, fillWidth());
+                bottom.addView(meter, fillWidthHeightMargin(dp(7), dp(4), dp(2), dp(4), dp(3)));
                 bottom.addView(name, fillWidth());
                 root.addView(bottom, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
@@ -2254,6 +2739,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                         bindItemIcon(a, icon, fallback);
                     }
                 }
+                value.setVisibility(View.VISIBLE);
                 setTextIfChanged(value, val);
                 setTextIfChanged(name, displayName == null ? "" : displayName);
             }

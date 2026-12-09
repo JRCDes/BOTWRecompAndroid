@@ -350,20 +350,17 @@ static void bias_update(GyroBias *b, const float d[3], const float accel[3], boo
     }
 }
 
-// Smooth radial zero-drift noise gate matching Switch nn::hid::GyroscopeZeroDriftMode (m_lock held).
-// Eliminates stationary MEMS micro-drift and hand tremor without axial snapping or blocking deliberate turns.
+// Zero-drift noise gate matching nn::hid::GyroscopeZeroDriftMode's intent (m_lock held): rest stays still, but small
+// deliberate turns pass. A soft knee, scale = m^2 / (m^2 + k^2), with no hard dead zone: the old gate zeroed everything
+// under ~0.5 deg/s and then ramped steeply, so fine bow / scope aiming stuck and then jumped (choppy small movements).
+// At m = k half the motion passes; at 3k 90%; at 6k 97%. Only near-rest jitter (well under k) is cut, smoothly.
 static void apply_zero_drift(float w[3], bool phone, bool bias_ready) {
-    static const float mode_dz[3] = {0.003f, 0.006f, 0.009f};
+    static const float mode_k[3] = {0.0012f, 0.0025f, 0.0040f};
     int mode = m_zero_drift_mode >= 0 && m_zero_drift_mode <= 2 ? m_zero_drift_mode : 1;
-    float dz = mode_dz[mode] + (phone ? 0.002f : 0.0f) + (bias_ready ? 0.0f : 0.003f);
-    float mag = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
-    if (mag <= dz) {
-        w[0] = w[1] = w[2] = 0.0f;
-    } else if (mag < 2.0f * dz) {
-        float u = (mag - dz) / dz;
-        float scale = u * u * (3.0f - 2.0f * u);
-        w[0] *= scale, w[1] *= scale, w[2] *= scale;
-    }
+    float k = mode_k[mode] + (phone ? 0.0008f : 0.0f) + (bias_ready ? 0.0f : 0.0015f);
+    float m2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    float scale = m2 / (m2 + k * k);
+    w[0] *= scale, w[1] *= scale, w[2] *= scale;
 }
 
 #ifdef __ANDROID__

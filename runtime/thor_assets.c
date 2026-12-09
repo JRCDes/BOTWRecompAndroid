@@ -66,6 +66,7 @@ static bool want_rom_path(const char *p) {
     return !strncmp(p, "UI/MapTex/MainField/MapTex1_", 28) ||
            !strncmp(p, "UI/StockItem/", 13) ||
            !strncmp(p, "Pack/Bootup_", 12) ||
+           !strcmp(p, "Actor/ActorInfo.product.sbyml") ||
            !strcmp(p, "Pack/Bootup.pack");
 }
 
@@ -149,12 +150,14 @@ static void find_romfs_source(char *out, size_t cap, bool *is_dir) {
 }
 
 static const char *g_rom_seen_link, *g_rom_seen_dir;
+static int g_rom_gen;  // bumped whenever the source is re-picked: tables built from the old one are rebuilt
 
 static void rom_index_clear_locked(void) {
     for (int i = 0; i < g_rom.count; i++) free(g_rom.entries[i].path);
     g_rom.count = 0;
     g_rom.ready = false;
     g_rom.source_path[0] = 0;
+    g_rom_gen++;
 }
 
 static bool ensure_rom_index_locked(void) {
@@ -676,6 +679,7 @@ bool thor_decode_tower_regions(int dim, int **out_grid) {
 
 static struct {
     bool built;
+    int gen;
     bool have_variants;
     uint16_t mask[10][10];  // col A..J, row 0..9
 } g_reveal;
@@ -693,9 +697,11 @@ static void note_maptex_name(const char *name) {
 }
 
 static void build_reveal_table_locked(void) {
-    if (g_reveal.built) return;
     if (!ensure_rom_index_locked()) return;
+    if (g_reveal.built && g_reveal.gen == g_rom_gen) return;
     g_reveal.built = true;
+    g_reveal.gen = g_rom_gen;
+    g_reveal.have_variants = false;
     memset(g_reveal.mask, 0, sizeof g_reveal.mask);
     if (g_rom.is_dir) {
         char dir[1400];
@@ -1144,4 +1150,75 @@ void thor_names_status(char *out, size_t cap) {
     else
         snprintf(out, cap, "names not loaded: %s", g_msg.tries ? g_msg.why : "not tried yet");
     pthread_mutex_unlock(&g_names_lock);
+}
+
+// ------------------------------------------------------------------ Max durability (Actor/ActorInfo.product.sbyml)
+// ActorInfo lists every actor with its generalLife: a weapon's, bow's or shield's durability when new.
+typedef struct {
+    char *actor;
+    int life;
+} ThorLifeEntry;
+
+static struct {
+    bool loaded;
+    int gen;
+    uint64_t last_try_ms;
+    ThorLifeEntry *e;
+    int n;
+} g_life;
+static pthread_mutex_t g_life_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int life_cmp(const void *a, const void *b) {
+    return strcmp(((const ThorLifeEntry *)a)->actor, ((const ThorLifeEntry *)b)->actor);
+}
+
+static void load_life_table_locked(void) {
+    uint64_t now_ms = plat_now_ns() / 1000000ull;
+    if (g_life.loaded) return;
+    if (g_life.last_try_ms && now_ms - g_life.last_try_ms < 15000ull) return;
+    g_life.last_try_ms = now_ms;
+    size_t raw_n = 0;
+    uint8_t *raw = read_rom_file("Actor/ActorInfo.product.sbyml", &raw_n);
+    if (!raw) return;
+    size_t dn = 0;
+    uint8_t *dec = (raw_n >= 16 && !memcmp(raw, "Yaz0", 4)) ? yaz0_decompress(raw, raw_n, &dn) : NULL;
+    Byml b;
+    bool ok = byml_read(dec ? dec : raw, dec ? dn : raw_n, &b);
+    free(dec);
+    free(raw);
+    if (!ok) return;
+    BymlNode *actors = byml_hash_get(&b.root, "Actors");
+    if (actors && actors->type == BYML_ARRAY) {
+        g_life.e = (ThorLifeEntry *)calloc((size_t)actors->v.arr.n + 1, sizeof(ThorLifeEntry));
+        for (int i = 0; g_life.e && i < actors->v.arr.n; i++) {
+            BymlNode *a = byml_arr_at(actors, i);
+            BymlNode *nm = a ? byml_hash_get(a, "name") : NULL;
+            BymlNode *lf = a ? byml_hash_get(a, "generalLife") : NULL;
+            if (!nm || nm->type != BYML_STRING || !lf) continue;
+            int life = lf->type == BYML_INT ? lf->v.i : lf->type == BYML_UINT ? (int)lf->v.u :
+                       lf->type == BYML_FLOAT ? (int)lf->v.f : 0;
+            if (life <= 0 || life > 100000) continue;
+            g_life.e[g_life.n].actor = strdup(nm->v.str);
+            g_life.e[g_life.n].life = life;
+            if (g_life.e[g_life.n].actor) g_life.n++;
+        }
+        if (g_life.n > 1) qsort(g_life.e, (size_t)g_life.n, sizeof(*g_life.e), life_cmp);
+    }
+    byml_free(&b);
+    g_life.loaded = g_life.n > 0;
+    LOG("[thor] durability table: %d actors\n", g_life.n);
+}
+
+int thor_item_max_life(const char *actor) {
+    if (!safe_actor_id(actor)) return -1;
+    pthread_mutex_lock(&g_life_lock);
+    load_life_table_locked();
+    int r = -1;
+    if (g_life.n) {
+        ThorLifeEntry k = {.actor = (char *)actor};
+        ThorLifeEntry *e = (ThorLifeEntry *)bsearch(&k, g_life.e, (size_t)g_life.n, sizeof(k), life_cmp);
+        if (e) r = e->life;
+    }
+    pthread_mutex_unlock(&g_life_lock);
+    return r;
 }
