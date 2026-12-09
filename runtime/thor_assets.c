@@ -18,6 +18,16 @@
 #include "rt.h"
 #include "settings.h"
 
+#define BCDEC_STATIC
+#define BCDEC_IMPLEMENTATION
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "nvn/bcdec.h"  // (Unlicense; also used by nvn/vulkan/textures.c)
+#pragma GCC diagnostic pop
+
+// services/fs.c: a file of the game's own RomFS read from the player's files, from any thread.
+uint8_t *fs_romfs_original(const char *path, size_t *size);
+
 static pthread_mutex_t g_rom_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_names_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -81,30 +91,40 @@ static int rom_entry_cmp(const void *a, const void *b) {
     return strcmp(((const ThorRomEntry *)a)->path, ((const ThorRomEntry *)b)->path);
 }
 
+// Does this candidate hold the whole game (not just the movies a romfs.bin setup keeps beside it in romfs/)?
+static bool source_has_game(const char *path, bool is_dir) {
+    struct stat sb;
+    if (is_dir) {
+        char p[1400];
+        snprintf(p, sizeof p, "%s/Pack/Bootup.pack", path);
+        return stat(p, &sb) == 0 && S_ISREG(sb.st_mode);
+    }
+    return stat(path, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size > (64ll << 20);
+}
+
+static bool try_source(const char *path, char *out, size_t cap, bool *is_dir) {
+    struct stat sb;
+    if (!path || !path[0] || stat(path, &sb) != 0) return false;
+    bool dir = S_ISDIR(sb.st_mode);
+    if (!dir && !S_ISREG(sb.st_mode)) return false;
+    if (!source_has_game(path, dir)) return false;
+    snprintf(out, cap, "%s", path);
+    *is_dir = dir;
+    return true;
+}
+
+// Same order the game's file service uses (services/fs.c open_romfs_storage): the player's own romfs/ folder or
+// romfs.bin named by romfs.link, else <version>/extracted/romfs.bin. A romfs/ folder next to a romfs.bin holds only
+// the movies, so it is used only when it really has the game's packs.
 static void find_romfs_source(char *out, size_t cap, bool *is_dir) {
     out[0] = 0;
     *is_dir = false;
-    struct stat sb;
-    if (g_romfs_link) {
-        if (stat(g_romfs_link, &sb) == 0 && S_ISDIR(sb.st_mode)) {
-            snprintf(out, cap, "%s", g_romfs_link);
-            *is_dir = true;
-            return;
-        }
-        if (stat(g_romfs_link, &sb) == 0 && S_ISREG(sb.st_mode)) {
-            snprintf(out, cap, "%s", g_romfs_link);
-            return;
-        }
-    }
+    char p[1200];
+    if (try_source(g_romfs_link, out, cap, is_dir)) return;
     if (g_romfs_dir) {
-        if (stat(g_romfs_dir, &sb) == 0 && S_ISDIR(sb.st_mode)) {
-            snprintf(out, cap, "%s", g_romfs_dir);
-            *is_dir = true;
-            return;
-        }
-        snprintf(out, cap, "%s.bin", g_romfs_dir);
-        if (stat(out, &sb) == 0 && S_ISREG(sb.st_mode)) return;
-        out[0] = 0;
+        snprintf(p, sizeof p, "%s.bin", g_romfs_dir);
+        if (try_source(p, out, cap, is_dir)) return;
+        if (try_source(g_romfs_dir, out, cap, is_dir)) return;
     }
     static const int k_vers[] = {190, 182, 160, 100};
     for (int i = 0; i < 4; i++) {
@@ -116,44 +136,74 @@ static void find_romfs_source(char *out, size_t cap, bool *is_dir) {
         if (f) {
             size_t n = fread(target, 1, sizeof target - 1, f);
             fclose(f);
+            target[n] = 0;
             while (n && (target[n - 1] == '\n' || target[n - 1] == '\r')) target[--n] = 0;
-            if (n && stat(target, &sb) == 0) {
-                snprintf(out, cap, "%s", target);
-                *is_dir = S_ISDIR(sb.st_mode);
-                return;
-            }
+            if (n && try_source(target, out, cap, is_dir)) return;
         }
-        snprintf(out, cap, "%s/romfs", root);
-        if (stat(out, &sb) == 0 && S_ISDIR(sb.st_mode)) {
-            *is_dir = true;
-            return;
-        }
-        snprintf(out, cap, "%s/romfs.bin", root);
-        if (stat(out, &sb) == 0 && S_ISREG(sb.st_mode)) return;
-        out[0] = 0;
+        snprintf(p, sizeof p, "%s/romfs.bin", root);
+        if (try_source(p, out, cap, is_dir)) return;
+        snprintf(p, sizeof p, "%s/romfs", root);
+        if (try_source(p, out, cap, is_dir)) return;
     }
+    out[0] = 0;
+}
+
+static const char *g_rom_seen_link, *g_rom_seen_dir;
+
+static void rom_index_clear_locked(void) {
+    for (int i = 0; i < g_rom.count; i++) free(g_rom.entries[i].path);
+    g_rom.count = 0;
+    g_rom.ready = false;
+    g_rom.source_path[0] = 0;
 }
 
 static bool ensure_rom_index_locked(void) {
+    // Re-pick the source once the game boots (main.c sets g_romfs_link / g_romfs_dir then).
+    if (g_rom.ready && (g_rom_seen_link != g_romfs_link || g_rom_seen_dir != g_romfs_dir)) rom_index_clear_locked();
     if (g_rom.ready && g_rom.source_path[0]) return true;
+    g_rom_seen_link = g_romfs_link;
+    g_rom_seen_dir = g_romfs_dir;
     find_romfs_source(g_rom.source_path, sizeof g_rom.source_path, &g_rom.is_dir);
     if (!g_rom.source_path[0]) return false;
     g_rom.ready = true;
-    if (g_rom.is_dir) return true;
+    if (g_rom.is_dir) {
+        LOG("[thor] game files for the companion: %s (folder)\n", g_rom.source_path);
+        return true;
+    }
     int fd = open(g_rom.source_path, O_RDONLY);
     if (fd < 0) {
         g_rom.source_path[0] = 0;
+        g_rom.ready = false;
         return false;
     }
     char why[256];
     if (!romfs_image_files(fd, add_rom_entry, NULL, why, sizeof why)) {
         close(fd);
-        g_rom.source_path[0] = 0;
+        rom_index_clear_locked();
         return false;
     }
     close(fd);
     if (g_rom.count > 1) qsort(g_rom.entries, (size_t)g_rom.count, sizeof(*g_rom.entries), rom_entry_cmp);
+    LOG("[thor] game files for the companion: %s (%d indexed)\n", g_rom.source_path, g_rom.count);
     return true;
+}
+
+void thor_rom_source(char *out, size_t cap) {
+    if (!out || !cap) return;
+    pthread_mutex_lock(&g_rom_lock);
+    if (ensure_rom_index_locked()) {
+        const char *s = g_rom.source_path;
+        const char *tail = s + strlen(s);
+        int slashes = 0;
+        while (tail > s && slashes < 2) {  // last two path parts only: no full paths on screen
+            tail--;
+            if (*tail == '/') slashes++;
+        }
+        snprintf(out, cap, "%s%s", tail == s ? "" : "...", tail);
+    } else {
+        snprintf(out, cap, "no game files found");
+    }
+    pthread_mutex_unlock(&g_rom_lock);
 }
 
 static uint8_t *read_rom_file(const char *rel, size_t *out_size) {
@@ -175,12 +225,12 @@ static uint8_t *read_rom_file(const char *rel, size_t *out_size) {
     }
     pthread_mutex_unlock(&g_rom_lock);
 
-    if (!source[0]) return NULL;
+    if (!source[0]) return fs_romfs_original(rel, out_size);
     if (is_dir) {
         char p[1400];
         snprintf(p, sizeof p, "%s/%s", source, rel);
         FILE *f = fopen(p, "rb");
-        if (!f) return NULL;
+        if (!f) return fs_romfs_original(rel, out_size);
         struct stat sb;
         if (fstat(fileno(f), &sb) != 0 || sb.st_size <= 0 || (uint64_t)sb.st_size > (64u << 20)) {
             fclose(f);
@@ -198,7 +248,8 @@ static uint8_t *read_rom_file(const char *rel, size_t *out_size) {
         return buf;
     }
 
-    if (!found || sz == 0 || sz > (64u << 20)) return NULL;
+    if (!found) return fs_romfs_original(rel, out_size);
+    if (sz == 0 || sz > (64u << 20)) return NULL;
     int fd = open(source, O_RDONLY);
     if (fd < 0) return NULL;
     uint8_t *buf = (uint8_t *)malloc((size_t)sz);
@@ -355,7 +406,38 @@ static bool bntx_decode_argb(const uint8_t *f, size_t n, int *out_w, int *out_h,
                 }
             }
         }
+    } else if (type == 0x1B || type == 0x1C || type == 0x1D || type == 0x20) {  // BC2, BC3, BC4, BC7
+        uint32_t blk_bytes = (type == 0x1D) ? 8u : 16u;
+        uint32_t wb = (w + 3u) / 4u, hb = (h + 3u) / 4u;
+        uint32_t row_bytes = wb * blk_bytes, wg = (row_bytes + 63u) / 64u;
+        uint8_t px[4 * 4 * 4];
+        for (uint32_t by = 0; by < hb; by++) {
+            for (uint32_t bx = 0; bx < wb; bx++) {
+                uint64_t a = gob_addr(bx * blk_bytes, by, wg, bh);
+                if (base + payload + a + blk_bytes > n) { free(argb); return false; }
+                const uint8_t *blk = f + base + payload + a;
+                if (type == 0x1D) {
+                    uint8_t r[16];
+                    bcdec_bc4(blk, r, 4);
+                    for (int i = 0; i < 16; i++) px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = r[i], px[i * 4 + 3] = 0xFF;
+                } else if (type == 0x1B) {
+                    bcdec_bc2(blk, px, 16);
+                } else if (type == 0x1C) {
+                    bcdec_bc3(blk, px, 16);
+                } else {
+                    bcdec_bc7(blk, px, 16);
+                }
+                for (uint32_t py = 0; py < 4 && by * 4u + py < h; py++) {
+                    for (uint32_t pxx = 0; pxx < 4 && bx * 4u + pxx < w; pxx++) {
+                        const uint8_t *q = px + (py * 4u + pxx) * 4u;
+                        argb[(size_t)(by * 4u + py) * w + (bx * 4u + pxx)] =
+                            ((uint32_t)q[3] << 24) | ((uint32_t)q[0] << 16) | ((uint32_t)q[1] << 8) | q[2];
+                    }
+                }
+            }
+        }
     } else {
+        LOG("[thor] texture format 0x%x not supported\n", fmt);
         free(argb);
         return false;
     }

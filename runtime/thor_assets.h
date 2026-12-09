@@ -36,6 +36,9 @@ bool thor_decode_map_tile_reveal(int col, int row, int max_dim, int reveal, int 
 // Shrine and place names from StaticMsg/Dungeon.msbt and StaticMsg/LocationMarker.msbt ("Dungeon000" -> shrine).
 bool thor_lookup_place_name(const char *label, char *out, size_t out_cap);
 
+// Short description of which game files the companion reads (last path parts only).
+void thor_rom_source(char *out, size_t cap);
+
 // One line describing whether item names loaded, for the companion's diagnostics.
 void thor_names_status(char *out, size_t cap);
 

@@ -625,13 +625,14 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         place_label(map, place, sizeof place);
         json_escape(place, place_esc, sizeof place_esc);
     }
-    char names_diag[200], diag[400], diag_esc[480];
+    char names_diag[200], src_diag[160], diag[600], diag_esc[720];
     thor_names_status(names_diag, sizeof names_diag);
-    snprintf(diag, sizeof diag, "Towers: %s (map %d, flags %d) | Map art: %s | %s", tower_src, reveal, towers,
-             thor_map_has_reveal_variants() ? "fog variants" : "plain + overlay", names_diag);
+    thor_rom_source(src_diag, sizeof src_diag);
+    snprintf(diag, sizeof diag, "Towers: %s (map %d, flags %d) | Map art: %s | %s | Files: %s", tower_src, reveal, towers,
+             thor_map_has_reveal_variants() ? "fog variants" : "plain + overlay", names_diag, src_diag);
     json_escape(diag, diag_esc, sizeof diag_esc);
 
-    char out[4096];
+    char out[4608];
     snprintf(out, sizeof out,
         "{\"inGame\":%s,\"gameVersion\":%d,\"fps\":%.1f,\"gpuMs\":%.2f,\"gpu\":\"%s\","
         "\"fpsMode\":%d,\"fpsNow\":%d,\"showFps\":%s,\"shadows\":%s,\"thermalCap\":%s,\"dualScreen\":%d,"

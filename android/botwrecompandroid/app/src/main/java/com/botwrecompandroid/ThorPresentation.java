@@ -243,7 +243,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
             c.save();
             c.translate(cx, cy);
-            if (hasHeading) c.rotate(headingDeg);
+            if (hasHeading) c.rotate(drawH);
             path.reset();
             path.moveTo(0f, -r * 0.72f);
             path.lineTo(r * 0.27f, r * 0.42f);
@@ -364,6 +364,10 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private String mapName = "";
         private float playerX, playerZ, headingDeg;
         private boolean hasHeading;
+        // What is drawn: eases toward the latest sample every frame, so the map glides instead of stepping 4x a second.
+        private float dispX, dispZ, dispH;
+        private boolean dispInit;
+        private long lastFrameNs;
         private int litMask = -1;
         private int fogBuiltForMask = -2;
         private volatile int[] regionGrid;
@@ -375,6 +379,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private final Handler mainUi = new Handler(Looper.getMainLooper());
         private volatile Bitmap[][] overviewTiles = new Bitmap[GRID_N][GRID_N];
         private final LruCache<Integer, Bitmap> hiTiles = new LruCache<>(24);
+        private final Set<Integer> freshHi = Collections.synchronizedSet(new HashSet<>());
+        private boolean staleHi;
         private final Set<Integer> pendingTiles = Collections.synchronizedSet(new HashSet<>());
         private volatile boolean revealArt;
         private volatile boolean assetsProbed;
@@ -536,6 +542,11 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             for (int c = 0; c < GRID_N; c++) copy[c] = fresh[c].clone();
             mainUi.post(() -> {
                 if (destroyed || gen != tileGen) return;
+                // While a new generation decodes, keep showing the old tile instead of a blank square.
+                Bitmap[][] old = overviewTiles;
+                for (int c = 0; c < GRID_N; c++)
+                    for (int r = 0; r < GRID_N; r++)
+                        if (copy[c][r] == null && old != null) copy[c][r] = old[c][r];
                 overviewTiles = copy;
                 invalidate();
             });
@@ -547,7 +558,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             if (mask == tileMask) return;
             tileMask = mask;
             final int gen = ++tileGen;
-            hiTiles.evictAll();
+            staleHi = true;
             pendingTiles.clear();
             if (destroyed) return;
             try {
@@ -560,7 +571,11 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             final int gen = tileGen, mask = tileMask;
             final int key = (col << 8) | row;
             final int pendKey = (gen << 16) | key;
-            if (hiTiles.get(key) != null || !pendingTiles.add(pendKey)) return;
+            if (staleHi) {
+                freshHi.clear();
+                staleHi = false;
+            }
+            if ((hiTiles.get(key) != null && freshHi.contains(key)) || !pendingTiles.add(pendKey)) return;
             try {
                 tileExec.execute(() -> {
                     try {
@@ -571,6 +586,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                         mainUi.post(() -> {
                             if (destroyed || gen != tileGen) return;
                             hiTiles.put(key, bmp);
+                            freshHi.add(key);
                             invalidate();
                         });
                     } catch (Throwable ignored) {
@@ -598,8 +614,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         void recenter() {
             followPlayer = true;
             if (worldReady) {
-                camX = playerX;
-                camZ = playerZ;
+                camX = dispInit ? dispX : playerX;
+                camZ = dispInit ? dispZ : playerZ;
             }
             if (onModeChanged != null) onModeChanged.run();
             invalidate();
@@ -667,11 +683,13 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     pushTrail(this.playerX, this.playerZ);
                     dirty = true;
                 }
-                if ((followPlayer || circular) && (Math.abs(camX - this.playerX) > 2.0f || Math.abs(camZ - this.playerZ) > 2.0f)) {
-                    camX = this.playerX;
-                    camZ = this.playerZ;
-                    dirty = true;
+                if (!dispInit) {
+                    dispX = this.playerX;
+                    dispZ = this.playerZ;
+                    dispH = this.headingDeg;
+                    dispInit = true;
                 }
+                if (followPlayer || circular) dirty = true;
             }
             if (dirty && isShown()) invalidate();
         }
@@ -792,10 +810,47 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             return Math.min(w / (WORLD_HALF * 2f), h / (WORLD_HALF * 2f)) * zoom;
         }
 
+        /** Eases the drawn position/heading toward the latest sample; true while still moving. */
+        private boolean stepEasing() {
+            long now = System.nanoTime();
+            float dt = lastFrameNs == 0 ? 0.016f : Math.min(0.1f, (now - lastFrameNs) / 1e9f);
+            lastFrameNs = now;
+            if (!dispInit) {
+                dispX = playerX;
+                dispZ = playerZ;
+                dispH = headingDeg;
+                dispInit = true;
+            }
+            float dx = playerX - dispX, dz = playerZ - dispZ;
+            float dh = ((headingDeg - dispH) % 360f + 540f) % 360f - 180f;
+            if (dx * dx + dz * dz > 300f * 300f) {  // warp, fast travel: jump
+                dispX = playerX;
+                dispZ = playerZ;
+                dispH = headingDeg;
+                return false;
+            }
+            float k = 1f - (float) Math.exp(-dt / 0.11f);
+            dispX += dx * k;
+            dispZ += dz * k;
+            dispH += dh * k;
+            boolean moving = Math.abs(dx) > 0.05f || Math.abs(dz) > 0.05f || Math.abs(dh) > 0.2f;
+            if (!moving) {
+                dispX = playerX;
+                dispZ = playerZ;
+                dispH = headingDeg;
+            }
+            return moving;
+        }
+
         @Override
         protected void onDraw(Canvas c) {
             float w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
+            boolean easing = worldReady && stepEasing();
+            if (worldReady && (followPlayer || circular)) {
+                camX = dispX;
+                camZ = dispZ;
+            }
             float cx = w * 0.5f;
             float cy = h * 0.5f;
             float radius = Math.min(w, h) * 0.5f - ringPaint.getStrokeWidth();
@@ -816,6 +871,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 c.restore();
                 c.drawCircle(cx, cy, radius, ringPaint);
             }
+            if (easing && isShown()) postInvalidateOnAnimation();
+            else lastFrameNs = 0;
         }
 
         private void drawWorld(Canvas c, float w, float h, float cx, float cy) {
@@ -923,14 +980,15 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             }
 
             // 5) Link: arrow + view cone
-            float px = cx + (playerX - camX) * scale;
-            float pz = cy + (playerZ - camZ) * scale;
+            float px = cx + (dispX - camX) * scale;
+            float pz = cy + (dispZ - camZ) * scale;
+            float drawH = dispH;
             float s = density;
             if (!circular) c.drawCircle(px, pz, 16f * s, playerGlowPaint);
             if (hasHeading) {
                 float rCone = (circular ? 150f : 44f) * s;
                 coneRect.set(px - rCone, pz - rCone, px + rCone, pz + rCone);
-                c.drawArc(coneRect, headingDeg - 90f - 30f, 60f, true, conePaint);
+                c.drawArc(coneRect, drawH - 90f - 30f, 60f, true, conePaint);
             }
             c.save();
             c.translate(px, pz);
