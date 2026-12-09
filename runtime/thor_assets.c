@@ -16,7 +16,8 @@
 #include "romfs_build.h"
 #include "rt.h"
 
-static pthread_mutex_t g_thor_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_rom_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_names_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint16_t rd16le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
 static uint32_t rd32le(const uint8_t *p) {
@@ -149,7 +150,7 @@ static uint8_t *read_rom_file(const char *rel, size_t *out_size) {
     uint64_t off = 0, sz = 0;
     bool found = false;
 
-    pthread_mutex_lock(&g_thor_lock);
+    pthread_mutex_lock(&g_rom_lock);
     if (ensure_rom_index_locked()) {
         snprintf(source, sizeof source, "%s", g_rom.source_path);
         is_dir = g_rom.is_dir;
@@ -159,7 +160,7 @@ static uint8_t *read_rom_file(const char *rel, size_t *out_size) {
             if (e) { off = e->off; sz = e->size; found = true; }
         }
     }
-    pthread_mutex_unlock(&g_thor_lock);
+    pthread_mutex_unlock(&g_rom_lock);
 
     if (!source[0]) return NULL;
     if (is_dir) {
@@ -624,7 +625,7 @@ const char *thor_lookup_item_name(const char *actor, char *out, size_t out_cap) 
     if (!out || !out_cap) return "";
     out[0] = 0;
     if (!actor || !actor[0]) return out;
-    pthread_mutex_lock(&g_thor_lock);
+    pthread_mutex_lock(&g_names_lock);
     ensure_names_loaded_locked();
     const char *found = NULL;
     if (g_names.count > 0) {
@@ -632,11 +633,8 @@ const char *thor_lookup_item_name(const char *actor, char *out, size_t out_cap) 
         ThorNameEntry *e = (ThorNameEntry *)bsearch(&key, g_names.entries, (size_t)g_names.count, sizeof(key), name_entry_cmp);
         if (e) found = e->name;
     }
-    pthread_mutex_unlock(&g_thor_lock);
-    if (found && found[0]) {
-        snprintf(out, out_cap, "%s", found);
-    } else {
-        format_fallback_name(actor, out, out_cap);
-    }
+    if (found && found[0]) snprintf(out, out_cap, "%s", found);
+    pthread_mutex_unlock(&g_names_lock);
+    if (!out[0]) format_fallback_name(actor, out, out_cap);
     return out;
 }

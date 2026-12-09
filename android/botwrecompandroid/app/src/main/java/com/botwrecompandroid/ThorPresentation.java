@@ -328,8 +328,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
         private final ExecutorService tileExec = Executors.newSingleThreadExecutor();
         private final Handler mainUi = new Handler(Looper.getMainLooper());
-        private Bitmap overviewBmp;
-        private Canvas overviewCanvas;
+        private final Bitmap[][] overviewTiles = new Bitmap[GRID_N][GRID_N];
         private boolean overviewRequested = false;
         private final LruCache<Integer, Bitmap> hiTiles = new LruCache<>(24);
         private final Set<Integer> pendingTiles = Collections.synchronizedSet(new HashSet<>());
@@ -342,6 +341,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
         HyruleMapView(Context ctx) {
             super(ctx);
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null);
             bgPaint.setColor(0xFF07111B);
             tileScrimPaint.setColor(0x1604101A);
             gridPaint.setColor(0x1843C6F7);
@@ -422,19 +422,19 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             destroyed = true;
             tileExec.shutdownNow();
             hiTiles.evictAll();
-            if (overviewBmp != null) {
-                overviewBmp.recycle();
-                overviewBmp = null;
-                overviewCanvas = null;
+            for (int r = 0; r < GRID_N; r++) {
+                for (int c = 0; c < GRID_N; c++) {
+                    if (overviewTiles[c][r] != null) {
+                        overviewTiles[c][r].recycle();
+                        overviewTiles[c][r] = null;
+                    }
+                }
             }
         }
 
         private void startOverviewDecode() {
             if (overviewRequested || destroyed) return;
             overviewRequested = true;
-            overviewBmp = Bitmap.createBitmap(GRID_N * OVERVIEW_TILE_PX, GRID_N * OVERVIEW_TILE_PX, Bitmap.Config.RGB_565);
-            overviewBmp.eraseColor(0xFF0A1622);
-            overviewCanvas = new Canvas(overviewBmp);
             tileExec.execute(() -> {
                 for (int r = 0; r < GRID_N && !destroyed; r++) {
                     for (int c = 0; c < GRID_N && !destroyed; c++) {
@@ -450,15 +450,12 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                         final Bitmap tile = Bitmap.createBitmap(raw, 2, tw, tw, th, Bitmap.Config.ARGB_8888);
                         final int fc = c, fr = r;
                         mainUi.post(() -> {
-                            if (destroyed || overviewCanvas == null) {
+                            if (destroyed) {
                                 tile.recycle();
                                 return;
                             }
-                            srcRect.set(0, 0, tile.getWidth(), tile.getHeight());
-                            dstRect.set(fc * OVERVIEW_TILE_PX, fr * OVERVIEW_TILE_PX,
-                                    (fc + 1) * OVERVIEW_TILE_PX, (fr + 1) * OVERVIEW_TILE_PX);
-                            overviewCanvas.drawBitmap(tile, srcRect, dstRect, tilePaint);
-                            tile.recycle();
+                            if (overviewTiles[fc][fr] != null) overviewTiles[fc][fr].recycle();
+                            overviewTiles[fc][fr] = tile;
                             invalidate();
                         });
                     }
@@ -522,16 +519,25 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
         void updateTelemetry(boolean inGame, boolean worldReady, String map,
                              double x, double y, double z, double hdg, boolean hasH) {
+            float fx = (float) x, fy = (float) y, fz = (float) z;
+            float fh = hasH ? (float) hdg : this.headingDeg;
+            boolean effHasH = this.hasHeading || hasH;
             boolean dirty = this.inGame != inGame || this.worldReady != worldReady
-                    || !TextUtils.equals(this.mapName, map);
+                    || !TextUtils.equals(this.mapName, map)
+                    || Math.abs(this.playerX - fx) > 0.5f || Math.abs(this.playerZ - fz) > 0.5f
+                    || (effHasH && Math.abs(this.headingDeg - fh) > 1.0f);
             this.inGame = inGame;
             this.worldReady = worldReady;
             this.mapName = map != null ? map : "";
-            this.playerX = (float) x;
-            this.playerY = (float) y;
-            this.playerZ = (float) z;
-            this.headingDeg = (float) hdg;
-            this.hasHeading = hasH;
+            this.playerX = fx;
+            this.playerY = fy;
+            this.playerZ = fz;
+            if (hasH) {
+                this.headingDeg = fh;
+                this.hasHeading = true;
+            } else if (!worldReady) {
+                this.hasHeading = false;
+            }
 
             boolean mainField = worldReady && ("MainField".equals(this.mapName) || this.mapName.isEmpty());
             if (mainField) {
@@ -544,6 +550,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                         // Teleport / shrine warp resets breadcrumb line
                         trailCount = 0;
                         trailHead = 0;
+                        dirty = true;
                     }
                     if (trailCount == 0 || d2 >= 25f * 25f) {
                         pushTrail(this.playerX, this.playerZ);
@@ -561,7 +568,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     }
                 }
             }
-            if (dirty || worldReady) invalidate();
+            if (dirty) invalidate();
         }
 
         private void pushTrail(float x, float z) {
@@ -633,35 +640,34 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             float bz1 = cy + (WORLD_HALF_H - camZ) * scale;
 
             // 1) In-game Sheikah Slate topographic terrain layer (MapTex1_A-0 .. J-9)
-            if (overviewBmp != null) {
-                srcRect.set(0, 0, overviewBmp.getWidth(), overviewBmp.getHeight());
-                dstRect.set(bx0, bz0, bx1, bz1);
-                c.drawBitmap(overviewBmp, srcRect, dstRect, tilePaint);
-            }
-            if (zoom >= 1.65f) {
-                float tileWorld = 1000f;
-                int c0 = Math.max(0, (int) Math.floor((-cx / scale + camX + WORLD_HALF_W) / tileWorld));
-                int c1 = Math.min(GRID_N - 1, (int) Math.floor((cx / scale + camX + WORLD_HALF_W) / tileWorld));
-                int r0 = Math.max(0, (int) Math.floor((-cy / scale + camZ + WORLD_HALF_H) / tileWorld));
-                int r1 = Math.min(GRID_N - 1, (int) Math.floor((cy / scale + camZ + WORLD_HALF_H) / tileWorld));
-                for (int r = r0; r <= r1; r++) {
-                    for (int col = c0; col <= c1; col++) {
-                        Bitmap hi = hiTiles.get((col << 8) | r);
-                        if (hi != null) {
-                            float tx0 = cx + (-WORLD_HALF_W + col * tileWorld - camX) * scale;
-                            float tz0 = cy + (-WORLD_HALF_H + r * tileWorld - camZ) * scale;
-                            float tx1 = cx + (-WORLD_HALF_W + (col + 1) * tileWorld - camX) * scale;
-                            float tz1 = cy + (-WORLD_HALF_H + (r + 1) * tileWorld - camZ) * scale;
-                            srcRect.set(0, 0, hi.getWidth(), hi.getHeight());
-                            dstRect.set(tx0, tz0, tx1, tz1);
-                            c.drawBitmap(hi, srcRect, dstRect, tilePaint);
-                        } else {
-                            requestHiTile(col, r);
-                        }
+            c.save();
+            c.clipRect(0f, 0f, w, h);
+            float tileWorld = 1000f;
+            int c0 = Math.max(0, (int) Math.floor((-cx / scale + camX + WORLD_HALF_W) / tileWorld));
+            int c1 = Math.min(GRID_N - 1, (int) Math.floor((cx / scale + camX + WORLD_HALF_W) / tileWorld));
+            int r0 = Math.max(0, (int) Math.floor((-cy / scale + camZ + WORLD_HALF_H) / tileWorld));
+            int r1 = Math.min(GRID_N - 1, (int) Math.floor((cy / scale + camZ + WORLD_HALF_H) / tileWorld));
+            boolean wantHi = zoom >= 1.65f;
+            for (int r = r0; r <= r1; r++) {
+                for (int col = c0; col <= c1; col++) {
+                    Bitmap tile = wantHi ? hiTiles.get((col << 8) | r) : null;
+                    if (tile == null || tile.isRecycled()) {
+                        tile = overviewTiles[col][r];
+                        if (wantHi) requestHiTile(col, r);
+                    }
+                    if (tile != null && !tile.isRecycled()) {
+                        float tx0 = cx + (-WORLD_HALF_W + col * tileWorld - camX) * scale;
+                        float tz0 = cy + (-WORLD_HALF_H + r * tileWorld - camZ) * scale;
+                        float tx1 = cx + (-WORLD_HALF_W + (col + 1) * tileWorld - camX) * scale;
+                        float tz1 = cy + (-WORLD_HALF_H + (r + 1) * tileWorld - camZ) * scale;
+                        srcRect.set(0, 0, tile.getWidth(), tile.getHeight());
+                        dstRect.set(tx0, tz0, tx1, tz1);
+                        c.drawBitmap(tile, srcRect, dstRect, tilePaint);
                     }
                 }
             }
             c.drawRect(bx0, bz0, bx1, bz1, tileScrimPaint);
+            c.restore();
 
             // 2) Subtle Sheikah blueprint grid lines & region border
             for (int m = -5000; m <= 5000; m += 1000) {
@@ -902,10 +908,12 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private final List<InvItem> invItems = new ArrayList<>();
         private int invActiveRune = -1;
         private int invRunesOwned = 0xFF;
+        private final ExecutorService invStateExec = Executors.newSingleThreadExecutor();
         private final ExecutorService invIconExec = Executors.newFixedThreadPool(2);
         private final LruCache<String, Bitmap> invIconCache = new LruCache<>(160);
         private final Set<String> invIconPending = Collections.synchronizedSet(new HashSet<>());
         private final Set<String> invIconFailed = Collections.synchronizedSet(new HashSet<>());
+        private volatile boolean invInFlight = false;
         private volatile boolean presStopped = false;
 
         private static final class InvItem {
@@ -1014,6 +1022,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         @Override
         protected void onStop() {
             presStopped = true;
+            invStateExec.shutdownNow();
             invIconExec.shutdownNow();
             invIconCache.evictAll();
             if (mapView != null) mapView.destroy();
@@ -1238,10 +1247,29 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
 
         private void refreshInventory(boolean force) {
-            if (!force && activeTab != 2) return;
+            if ((!force && activeTab != 2) || presStopped || invInFlight) return;
+            if (lastInvJson.isEmpty() && invItems.isEmpty() && invStatusText != null) {
+                setTextIfChanged(invStatusText, "Loading inventory...");
+                invStatusText.setVisibility(View.VISIBLE);
+            }
+            invInFlight = true;
+            invStateExec.execute(() -> {
+                String raw = null;
+                try {
+                    if (!presStopped) raw = nativeInventoryState();
+                } catch (Throwable ignored) {
+                }
+                final String result = raw;
+                ui.post(() -> {
+                    invInFlight = false;
+                    if (presStopped || result == null || result.equals(lastInvJson)) return;
+                    applyInventoryJson(result);
+                });
+            });
+        }
+
+        private void applyInventoryJson(String raw) {
             try {
-                String raw = nativeInventoryState();
-                if (raw == null || raw.equals(lastInvJson)) return;
                 lastInvJson = raw;
                 JSONObject obj = new JSONObject(raw);
                 boolean inGame = obj.optBoolean("inGame", false);
@@ -1608,7 +1636,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private void updateMapFollowButton() {
             if (btnFollow != null && mapView != null) {
                 styleBtn(btnFollow, mapView.isFollowPlayer());
-                btnFollow.setText(mapView.isFollowPlayer() ? "Following" : "Recenter");
+                setTextIfChanged(btnFollow, mapView.isFollowPlayer() ? "Following" : "Recenter");
             }
         }
 
@@ -1645,13 +1673,13 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 String targetLabel = fpsNow == 4 ? "40" : fpsNow == 2 ? "60" : fpsNow == 3 ? "20" : fpsNow == 1 ? "30" : "Auto";
                 float targetNum = fpsNow == 4 ? 40f : fpsNow == 2 ? 60f : fpsNow == 3 ? 20f : 30f;
 
-                topStatsBadge.setText(String.format(Locale.ROOT,
+                setTextIfChanged(topStatsBadge, String.format(Locale.ROOT,
                         "%.1f / %s FPS  ·  GPU %.1f ms  ·  v%d",
                         fps, targetLabel, gpuMs, st.optInt("gameVersion", 0)));
                 topStatsBadge.setTextColor(fps >= targetNum * 0.9f ? GREEN : fps >= targetNum * 0.65f ? AMBER : TEXT_PRIMARY);
 
                 String thText = thermal >= 3 ? "HOT" : thermal >= 0 ? "OK" : "--";
-                topBatteryBadge.setText(String.format(Locale.ROOT,
+                setTextIfChanged(topBatteryBadge, String.format(Locale.ROOT,
                         "%.0f%%  ·  %.1f°C  ·  %.2f W  ·  %s",
                         battPct, battTemp, watts, thText));
                 topBatteryBadge.setTextColor(thermal >= 3 ? RED : thermal == 2 ? AMBER : TEXT_MUTED);
@@ -1667,36 +1695,36 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 updateMapFollowButton();
                 if (mapHudBadge != null) {
                     if (!inGame) {
-                        mapHudBadge.setText(String.format(Locale.ROOT, "Launcher · %.1f FPS", fps));
+                        setTextIfChanged(mapHudBadge, String.format(Locale.ROOT, "Launcher · %.1f FPS", fps));
                     } else if (!worldReady) {
-                        mapHudBadge.setText(String.format(Locale.ROOT, "Loading (v%d) · %.1f FPS",
+                        setTextIfChanged(mapHudBadge, String.format(Locale.ROOT, "Loading (v%d) · %.1f FPS",
                                 st.optInt("gameVersion", 0), fps));
                     } else {
                         String hdgCompact = hasH ? String.format(Locale.ROOT, "%s %.0f°", cardinal(h), h) : "--";
-                        mapHudBadge.setText(String.format(Locale.ROOT,
+                        setTextIfChanged(mapHudBadge, String.format(Locale.ROOT,
                                 "%s · %.0f, %.0f (Alt %.0fm) · %s · %.1f FPS",
                                 map, x, z, y, hdgCompact, fps));
                     }
                 }
 
                 if (!inGame) {
-                    worldText.setText("Prelaunch / Launcher active\n\nStart BOTW to view live Hyrule map");
-                    runeText.setText("Rune: --");
-                    gearText.setText("Sword: --\nBow: --\nShield: --\nArrows: --");
+                    setTextIfChanged(worldText, "Prelaunch / Launcher active\n\nStart BOTW to view live Hyrule map");
+                    setTextIfChanged(runeText, "Rune: --");
+                    setTextIfChanged(gearText, "Sword: --\nBow: --\nShield: --\nArrows: --");
                     compass.setHeading(0, false);
                 } else if (!worldReady) {
-                    worldText.setText("Loading / Title Screen\nGame v" + st.optInt("gameVersion", 0));
-                    runeText.setText("Rune: --");
-                    gearText.setText("Waiting for Hyrule world pointer...");
+                    setTextIfChanged(worldText, "Loading / Title Screen\nGame v" + st.optInt("gameVersion", 0));
+                    setTextIfChanged(runeText, "Rune: --");
+                    setTextIfChanged(gearText, "Waiting for Hyrule world pointer...");
                     compass.setHeading(0, false);
                 } else {
                     String hdgStr = hasH ? String.format(Locale.ROOT, "%.0f° (%s)", h, cardinal(h)) : "--";
-                    worldText.setText(String.format(Locale.ROOT,
+                    setTextIfChanged(worldText, String.format(Locale.ROOT,
                             "Area: %s\nPos: %.0f, %.0f, %.0f\nAlt: %.0f m\nHdg: %s",
                             map, x, y, z, y, hdgStr));
                     compass.setHeading(h, hasH);
-                    runeText.setText("Rune: " + runeName(st.optInt("rune", -1)));
-                    gearText.setText(String.format(Locale.ROOT,
+                    setTextIfChanged(runeText, "Rune: " + runeName(st.optInt("rune", -1)));
+                    setTextIfChanged(gearText, String.format(Locale.ROOT,
                             "Sword: %s\nBow: %s\nShield: %s\nArrows: %s",
                             shortItem(st.optString("sword", "")),
                             shortItem(st.optString("bow", "")),
@@ -1704,7 +1732,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                             shortItem(st.optString("arrows", ""))));
                 }
 
-                quickStatusText.setText(String.format(Locale.ROOT,
+                setTextIfChanged(quickStatusText, String.format(Locale.ROOT,
                         "Quick Target (%s) · Shadows %s · Thermal %s",
                         targetLabel, curShadows ? "On" : "Off", curThermalCap ? "On" : "Off"));
                 styleBtn(qBtn30, fpsMode == 1);
@@ -1712,15 +1740,19 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 styleBtn(qBtn60, fpsMode == 2);
                 styleBtn(qBtnHud, curShowFps);
 
-                // Tab 1 updates
-                frameHist.pushSample((float) fps, (float) gpuMs, targetNum);
-                String hrStr = headroom >= 0 ? String.format(Locale.ROOT, "%.0f%%", headroom * 100.0) : "--";
-                perfDetailText.setText(String.format(Locale.ROOT,
-                        "Framerate: %.1f FPS (Configured: %s · Active: %s)   ·   GPU Frame: %.2f ms\n"
-                                + "Battery: %.0f%%   ·   Temp: %.1f°C   ·   Power: %.2f W   ·   Thermal Status: %d   ·   Headroom: %s",
-                        fps, modeName(fpsMode), targetLabel, gpuMs,
-                        battPct, battTemp, watts, thermal, hrStr));
-                driverText.setText("Vulkan Device / Driver: " + st.optString("gpu", "--"));
+                // Tab 3 updates
+                if (activeTab == 3) {
+                    frameHist.pushSample((float) fps, (float) gpuMs, targetNum);
+                    String hrStr = headroom >= 0 ? String.format(Locale.ROOT, "%.0f%%", headroom * 100.0) : "--";
+                    setTextIfChanged(perfDetailText, String.format(Locale.ROOT,
+                            "Framerate: %.1f FPS (Configured: %s · Active: %s)   ·   GPU Frame: %.2f ms\n"
+                                    + "Battery: %.0f%%   ·   Temp: %.1f°C   ·   Power: %.2f W   ·   Thermal Status: %d   ·   Headroom: %s",
+                            fps, modeName(fpsMode), targetLabel, gpuMs,
+                            battPct, battTemp, watts, thermal, hrStr));
+                    setTextIfChanged(driverText, "Vulkan Device / Driver: " + st.optString("gpu", "--"));
+                } else {
+                    frameHist.pushSample((float) fps, (float) gpuMs, targetNum);
+                }
 
                 styleBtn(pBtnAuto, fpsMode == 0);
                 styleBtn(pBtn20, fpsMode == 3);
@@ -1807,12 +1839,21 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             b.setMinimumHeight(0);
             b.setMinHeight(0);
             b.setPadding(12, 10, 12, 10);
+            b.setFocusable(false);
+            b.setFocusableInTouchMode(false);
             b.setOnClickListener(v -> onClick.run());
             styleBtn(b, false);
             return b;
         }
 
+        private void setTextIfChanged(TextView tv, String text) {
+            if (tv != null && !TextUtils.equals(tv.getText(), text)) tv.setText(text);
+        }
+
         private void styleBtn(Button b, boolean active) {
+            Object prev = b.getTag();
+            if (prev instanceof Boolean && (Boolean) prev == active) return;
+            b.setTag(active);
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(active ? 0xFF1E5F7E : BG_CARD_ALT);
             bg.setCornerRadius(12f);
