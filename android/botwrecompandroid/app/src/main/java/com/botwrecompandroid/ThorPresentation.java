@@ -80,6 +80,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
     private static final int QA_CAM_SENS = 6;
     private static final int QA_CAM_CURVE = 7;
     private static final int QA_GAME_PAUSE = 8;
+    private static final int QA_NO_DURABILITY = 9;
 
     private static final int USE_SELECT_RUNE = 1;
     private static final int USE_ACTIVATE_RUNE = 2;
@@ -1317,7 +1318,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private ScrollView pageStatus;
         private CompassView compass;
         private TextView statusWorldText, statusGearText, statusRuneText, statusPerfText, statusDriverText, statusDiagText;
-        private TextView sBtn30, sBtn40, sBtn60, sBtnHud, sBtnShadows, sBtnThermal;
+        private TextView sBtn30, sBtn40, sBtn60, sBtnHud, sBtnShadows, sBtnThermal, sBtnDurability;
+        private boolean curNoDurability;
         private TextView cBtn100, cBtn150, cBtn200, cBtn300, cBtnCurve;
         private boolean curShowFps = true, curShadows = true, curThermalCap = true;
         private int curCamCurve;
@@ -1850,6 +1852,13 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             sBtnThermal = makeToggle("Thermal", () -> safeAction(QA_THERMAL_CAP, curThermalCap ? 0 : 1));
             addWeighted(fpsRow, sBtn30, sBtn40, sBtn60, sBtnHud, sBtnShadows, sBtnThermal);
             ctrlCard.addView(fpsRow, fillWidthMargin(0, 0, 0, dp(10)));
+
+            ctrlCard.addView(makeHeader("Gameplay"), fillWidthMargin(0, 0, 0, dp(6)));
+            LinearLayout gameRow = new LinearLayout(getContext());
+            gameRow.setOrientation(LinearLayout.HORIZONTAL);
+            sBtnDurability = makeToggle("Weapons never break: Off", () -> safeAction(QA_NO_DURABILITY, curNoDurability ? 0 : 1));
+            addWeighted(gameRow, sBtnDurability);
+            ctrlCard.addView(gameRow, fillWidthMargin(0, 0, 0, dp(10)));
 
             ctrlCard.addView(makeHeader("Camera"), fillWidthMargin(0, 0, 0, dp(6)));
             LinearLayout camRow = new LinearLayout(getContext());
@@ -2433,6 +2442,9 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 curShowFps = st.optBoolean("showFps", true);
                 curShadows = st.optBoolean("shadows", true);
                 curThermalCap = st.optBoolean("thermalCap", true);
+                curNoDurability = st.optBoolean("noDurability", false);
+                setTextIfChanged(sBtnDurability, curNoDurability ? "Weapons never break: On" : "Weapons never break: Off");
+                styleToggle(sBtnDurability, curNoDurability);
                 if (st.optInt("dualScreen", -1) == 0 && onDisableDual != null) {
                     onDisableDual.run();
                     return;

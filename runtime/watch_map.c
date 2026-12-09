@@ -702,7 +702,7 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
     char out[10240];
     snprintf(out, sizeof out,
         "{\"inGame\":%s,\"gameVersion\":%d,\"fps\":%.1f,\"gpuMs\":%.2f,\"gpu\":\"%s\","
-        "\"fpsMode\":%d,\"fpsNow\":%d,\"showFps\":%s,\"shadows\":%s,\"thermalCap\":%s,\"dualScreen\":%d,"
+        "\"fpsMode\":%d,\"fpsNow\":%d,\"showFps\":%s,\"shadows\":%s,\"thermalCap\":%s,\"dualScreen\":%d,\"noDurability\":%s,"
         "\"camSens\":%.2f,\"camCurve\":%d,"
         "\"battTempC\":%.1f,\"battPct\":%.0f,\"watts\":%.2f,\"thermal\":%d,\"headroom\":%.2f,"
         "\"worldReady\":%s,\"map\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"heading\":%s,\"towers\":%d,"
@@ -714,6 +714,7 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         in_game ? "true" : "false", g_game_version, cached_fps, vk_frame_gpu_ms(), gpu_esc,
         g_settings.fps_mode, fps_mode_now(), g_settings.show_fps ? "true" : "false",
         g_settings.shadows ? "true" : "false", g_settings.thermal_cap ? "true" : "false", g_settings.dual_screen,
+        g_settings.no_durability ? "true" : "false",
         g_settings.cam_stick_sens, g_settings.cam_stick_curve,
         ds.batt_temp_c, ds.batt_pct, ds.watts, ds.thermal, ds.headroom,
         have_world ? "true" : "false", map, pos[0], pos[1], pos[2], heading, towers,
@@ -761,6 +762,10 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeQuickAc
             g_settings.cam_stick_curve = value;
             settings_save();
         }
+        break;
+    case 9:
+        g_settings.no_durability = value != 0;
+        settings_save();
         break;
     case 8: {
         extern volatile int g_inject_plus;

@@ -313,26 +313,15 @@ for _a190, _a182, _f in CAMERA_SITES.values():
     PATCHES_182[_a182] = _f
 
 
-# Durability probe (1.9.0, temporary; runtime/native.c rt_durability_probe): log who calls the weapon's copy of its
-# life into the pouch (0x70007a9d38) and PauseMenuDataMgr::setEquippedWeaponValue (0x7000d93cb8), each caller once.
-# Placed on a plain register move early in each, where x0 (this), x1/x2 (value, type) and x30 (the caller) are intact.
-def _probe_weapon_sync(gen, a):
-    assert _w(gen, a) == 0x910003fd, hex(_w(gen, a))  # mov x29, sp
-    return ('{ extern void rt_durability_probe(const char *, uint64_t, uint64_t, int64_t, int64_t); '
-            'rt_durability_probe("weapon sync", c->x[30], c->x[0], -1, -1); c->x[29] = c->sp; }'
-            f'  /* {a:#x}: mov x29, sp (durability probe; tools/patches.py) */')
+# Durability off (settings no_durability; runtime/native.c rt_durability_life_arg has the why): the weapon's hit passes
+# its durability component a pointer to the weapon's life - with durability off, a scratch copy instead.
+def _durability_life_arg(gen, a):
+    assert _w(gen, a) == 0xaa0003e1, hex(_w(gen, a))  # mov x1, x0
+    return ('{ extern uint64_t rt_durability_life_arg(uint64_t); c->x[1] = rt_durability_life_arg(c->x[0]); }'
+            f'  /* {a:#x}: mov x1, x0 (durability off; tools/patches.py) */')
 
 
-def _probe_equip_value(gen, a):
-    assert _w(gen, a) == 0x2a0203f6, hex(_w(gen, a))  # mov w22, w2
-    return ('{ extern void rt_durability_probe(const char *, uint64_t, uint64_t, int64_t, int64_t); '
-            'rt_durability_probe("set equipped value", c->x[30], c->x[0], (int32_t)c->x[1], (int32_t)c->x[2]); '
-            'c->x[22] = (uint32_t)c->x[2]; }'
-            f'  /* {a:#x}: mov w22, w2 (durability probe; tools/patches.py) */')
-
-
-PATCHES_190[0x70007a9d44] = _probe_weapon_sync
-PATCHES_190[0x7000d93cdc] = _probe_equip_value
+PATCHES_190[0x70007b09e4] = _durability_life_arg
 
 
 def patches_for(build_id):
