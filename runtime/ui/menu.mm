@@ -1005,6 +1005,15 @@ static void tab_about(void) {
                    "motion aiming off."))
         settings_save();
     {
+        float gpct = floorf((g_settings.gyro_sens > 0.0f ? g_settings.gyro_sens : 1.0f) * 100.0f + 0.5f);
+        if (!g_settings.motion) opt_disable_next();
+        if (opt_slider("Gyro sensitivity", &gpct, 50, 200, 5, 100, "%g%%",
+                       "Scales gyro aiming speed (100% matches Switch 1:1 rotation).")) {
+            g_settings.gyro_sens = gpct / 100.0f;
+            settings_save();
+        }
+    }
+    {
         static const char *const sources[] = {"Auto", "Phone", "Controller"};
         if (opt_choice("Motion sensor", &g_settings.motion_source, sources, 3, 0,
                        "Auto: a controller's gyroscope once it sends live readings, the phone's otherwise. Phone: always the "

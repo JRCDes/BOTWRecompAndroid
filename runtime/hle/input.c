@@ -644,6 +644,18 @@ uint64_t input_buttons_now(void) { return (menu_input_captured() ? 0 : key_butto
 
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
+// Normalized right-stick vector (deadzoned controller/keyboard only) for custom camera scaling in hle/touch_cam.c.
+void input_stick_right(float *rx, float *ry) {
+    if (!rx || !ry) return;
+    if (menu_input_captured()) { *rx = 0.0f; *ry = 0.0f; return; }
+    float fx = clamp_axis(key_rx + pad_rx) / 32767.0f;
+    float fy = clamp_axis(key_ry + pad_ry) / 32767.0f;
+    float m = sqrtf(fx * fx + fy * fy);
+    if (m > 1.0f) { fx /= m; fy /= m; }
+    *rx = fx;
+    *ry = fy;
+}
+
 // NpadFullKeyState / NpadHandheldState / NpadJoy*State share this layout (0x28 bytes):
 // {int64 sampling, u64 buttons, AnalogStick L {x,y}, AnalogStick R {x,y}, u32 attributes}
 static void fill_state(Cpu *c) {

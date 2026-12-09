@@ -185,7 +185,14 @@ int framepace_target(void) {
     int fps = forced >= 0 ? forced : fps_mode_now() == 1 ? 30 : fps_mode_now() == 3 ? 20
             : fps_mode_now() == 4 ? vk_between_fps() : 60;
     if (movie > 0 && __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0 && (fps == 0 || fps > movie)) fps = movie;
-    if (menu > 0 && (fps == 0 || fps > menu) && in_menu()) fps = menu;
+    // Pause menu (Adventure Log / Inventory / System / Map: PAUSE_STATE != 0): let transitions run at 60 fps
+    // unless 20 fps mode or thermal throttle is active, while keeping title screen / popups at menu fps (30).
+    if (*(uint32_t *)(uintptr_t)PAUSE_STATE) {
+        if (menu > 0 && menu != 30) fps = menu;
+        else if (forced <= 0 && !framepace_thermal_capped() && fps_mode_now() != 3 && (fps == 0 || fps < 60)) fps = 60;
+    } else if (menu > 0 && (fps == 0 || fps > menu) && in_menu()) {
+        fps = menu;
+    }
     int ev = event >= 0 ? event : g_settings.event_fps_unlock ? 0 : 30;
     if (ev > 0 && (fps == 0 || fps > ev) && in_event()) fps = ev;
     return fps;
@@ -292,15 +299,18 @@ void rt_vfr_update(uint64_t vfr) {
     last_t = now;
     float ratio;
     bool paused = *(uint32_t *)(uintptr_t)PAUSE_STATE != 0;
+    bool sync_av = !paused && (in_event() || __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0);
+    int cur_target = framepace_target();
     if (paused) {
         // paused (it updates twice a frame): the frame's length between presents, nothing owed
         ratio = g_step;
         real = given = 0;
         last_target = -1;
     } else {
-        if (s > 0.25) s = 0.25;  // (a load: not owed)
+        double max_s = sync_av ? 1.0 : 0.25;
+        if (s > max_s) s = max_s;  // (a load / background stall: not owed)
         double period = framepace_period_ns() / 1e9;
-        int target = framepace_target();
+        int target = cur_target;
         if (target != last_target) smooth = period, last_step = 0;  // (a new pace: start from it)
         last_target = target;
         // Frame rate changed in the menu: the interval goes to the new one at once - its average took dozens of frames,
@@ -313,14 +323,16 @@ void rt_vfr_update(uint64_t vfr) {
         }
         smooth += (s - smooth) * 0.05;
         real += s;
-        // The step changes slowly: the game reads some deltas a frame late, and a step that jumps between frames
-        // moves the camera and Link apart. One period once the presents have kept the pace for half a second, else
-        // the average of ~20 frames; plus a fiftieth of what is owed; and at most 3% away from the last step.
-        double step = (g_grid_streak >= 30 ? period : smooth) + (real - given) * 0.02;
-        if (last_step > 0 && step > last_step * 1.03) step = last_step * 1.03;
+        // During cutscenes / movies (sync_av), audio plays continuously on its own real-time thread, so preserve up to
+        // 2.5 s of hitch debt and catch up faster/deeper instead of dropping owed time at 0.25 s and leaving subtitles behind.
+        double gain = sync_av ? 0.08 : 0.02;
+        double ramp = sync_av ? 1.08 : 1.03;
+        double max_step = sync_av ? 0.0833 : 0.05;
+        double step = (g_grid_streak >= 30 ? period : smooth) + (real - given) * gain;
+        if (last_step > 0 && step > last_step * ramp) step = last_step * ramp;
         if (last_step > 0 && step < last_step * 0.97) step = last_step * 0.97;
         if (step < 1.0 / FPS_CEILING) step = 1.0 / FPS_CEILING;
-        if (step > 0.05) step = 0.05;
+        if (step > max_step) step = max_step;
         last_step = step;
         ratio = (float)(step * 30);
     }
@@ -328,71 +340,82 @@ void rt_vfr_update(uint64_t vfr) {
     if (held) ratio = 1;
     if (!paused) {
         given += ratio / 30.0;
-        if (held || fabs(real - given) > 0.25) real = given;  // (nothing owed for a deliberate slow down)
-    }
-    // The interval switches some of the game's code between its 60 fps and 30 fps ways: only on a lasting change of
-    // the frame rate, never back and forth from one frame to the next.
-    slow += (ratio - slow) * 0.05;
-    uint32_t iv = g_vfr_iv;
-    // (Frame rate 40 / 45: the game's 60 fps way, interval 1, whatever the ratio - at 40 (0.75) the rule below kept 2
-    // while the frame loop ran at 1 (nvn/objects.c), the mismatch that sank Link at 20 fps)
-    extern double vk_frame_work_ms(void);
-    static int no_escape = -1;
-    if (no_escape < 0) no_escape = env_int("LARECOMP_NO_INTERVAL_ESCAPE", 0);
-    double w = no_escape ? -1 : vk_frame_work_ms();
-    // Into 20 fps only when the frames themselves are slow: a hitch's frames (a menu closing, a save, shaders compiling;
-    // over 100 ms, left out of the work) pushed the average over 1.3 while the work still fit 30 fps' 33 ms, and the
-    // game spent the next ~15 s at 20 (#374 #439 #433, POCO F7).
-    static int old_rules = -1;  // (LARECOMP_INTERVAL_OLD=1: 0.4.3's - no hitch check, no tries at 30; a test)
-    if (old_rules < 0) old_rules = env_int("LARECOMP_INTERVAL_OLD", 0);
-    bool hitch_only = !old_rules && w > 0 && w < 30.0;
-    if (fps_mode_now() == 4) iv = 1, slow = ratio;
-    else if (iv == 1 && slow > 0.85) iv = 2;
-    else if (iv == 2 && slow < 0.7) iv = 1;
-    else if (iv == 2 && slow > 1.3 && !hitch_only) iv = 3;
-    else if (iv == 3 && slow < 1.15) iv = 2;
-    {   // Back from a slower interval once the work fits the faster one for 2 s. At interval 3 the game presents every
-        // third refresh, so its ratio stays ~1.5 however light the frames get (at 2 in the 60 fps mode, 1): the rules
-        // above never let it go, and a hitch (a save, a menu, a load) left the game at 20 fps (or 30) for good (#339
-        // #374). Not in the 20 fps mode. LARECOMP_NO_INTERVAL_ESCAPE=1: as before.
-        static int fits;
-        bool can = (iv == 3 && fps_mode_now() != 3 && w > 0 && w < 26.0) ||
-                   (iv == 2 && fps_mode_now() == 2 && w > 0 && w < 13.0);
-        fits = can ? fits + 1 : 0;
-        if (fits > 60) iv--, slow = iv == 1 ? 0.5f : 1.0f, fits = 0;
-    }
-    {   // ... and a try at 30 fps every few seconds at 20: there the GPU has room, its governor lowers the clock until
-        // the frame fills it, and the work measured at 20 (27-40 ms) never fell under the 26 above although at 30 the
-        // same frames fit (#374: ~15 s at 20 after each menu). A try that falls back within 5 s doubles the wait (4 s
-        // up to 32 s); 10 s kept at 30 brings it back to 4.
-        static uint64_t at3_since, tried_at, wait_ns = 4000000000ull;
-        if (iv == 3 && g_vfr_iv != 3) at3_since = now;
-        if (iv == 3 && tried_at && now - tried_at < 5000000000ull && g_vfr_iv == 2) {
-            if (wait_ns < 32000000000ull) wait_ns *= 2;
-            tried_at = 0;
+        if (held) {
+            real = given;
+        } else if (sync_av) {
+            if (real - given > 2.5) real = given + 2.5;
+            else if (real - given < -0.5) real = given - 0.5;
+        } else if (fabs(real - given) > 0.25) {
+            real = given;  // (nothing owed for a deliberate slow down)
         }
-        if (iv == 2 && tried_at && now - tried_at > 10000000000ull) wait_ns = 4000000000ull, tried_at = 0;
-        if (iv == 3 && g_vfr_iv == 3 && fps_mode_now() != 3 && !no_escape && !old_rules && at3_since &&
-            now - at3_since > wait_ns && w > 0 && w < 45.0) {
-            char clk[48] = "";
-#ifdef __ANDROID__
-            {   // (the GPU's clock and cap there, when the system lets the app read them: platform/android.c)
-                extern void plat_gpu_clock_mhz(int *now_mhz, int *cap_mhz);
-                int g, cap;
-                plat_gpu_clock_mhz(&g, &cap);
-                if (g > 0) snprintf(clk, sizeof clk, ", GPU %d MHz (cap %d)", g, cap);
+    }
+    // Keep world interval/slow ratio steady while paused so exiting pause doesn't mismatch VFR_INTERVAL.
+    uint32_t iv = g_vfr_iv;
+    if (!paused) {
+        slow += (ratio - slow) * 0.05;
+        extern double vk_frame_work_ms(void);
+        static int no_escape = -1;
+        if (no_escape < 0) no_escape = env_int("LARECOMP_NO_INTERVAL_ESCAPE", 0);
+        double w = no_escape ? -1 : vk_frame_work_ms();
+        // Into 20 fps only when the frames themselves are slow: a hitch's frames (a menu closing, a save, shaders compiling;
+        // over 100 ms, left out of the work) pushed the average over 1.3 while the work still fit 30 fps' 33 ms, and the
+        // game spent the next ~15 s at 20 (#374 #439 #433, POCO F7).
+        static int old_rules = -1;  // (LARECOMP_INTERVAL_OLD=1: 0.4.3's - no hitch check, no tries at 30; a test)
+        if (old_rules < 0) old_rules = env_int("LARECOMP_INTERVAL_OLD", 0);
+        bool hitch_only = !old_rules && w > 0 && w < 30.0;
+    // Frame rate 40 / 45: keep VFR_INTERVAL at 2 (matching nvn/objects.c's interval 2) so UI bars and quick-select
+    // weapons/shields/runes don't step at half speed (20 Hz slow-motion) while VFR_RATIO keeps physics at 1.0x.
+    if (fps_mode_now() == 4) iv = 2, slow = ratio;
+    else if (sync_av && cur_target > 0 && cur_target <= 35 && iv == 1) iv = 2, slow = 1.0f;
+        else if (iv == 1 && slow > 0.85) iv = 2;
+        else if (iv == 2 && slow < 0.7) iv = 1;
+        else if (iv == 2 && slow > 1.3 && !hitch_only) iv = 3;
+        else if (iv == 3 && slow < 1.15) iv = 2;
+        {   // Back from a slower interval once the work fits the faster one for 2 s. At interval 3 the game presents every
+            // third refresh, so its ratio stays ~1.5 however light the frames get (at 2 in the 60 fps mode, 1): the rules
+            // above never let it go, and a hitch (a save, a menu, a load) left the game at 20 fps (or 30) for good (#339
+            // #374). Not in the 20 fps mode. LARECOMP_NO_INTERVAL_ESCAPE=1: as before.
+            static int fits;
+            bool can = (iv == 3 && fps_mode_now() != 3 && w > 0 && w < 26.0) ||
+                       (iv == 2 && fps_mode_now() == 2 && w > 0 && w < 13.0);
+            fits = can ? fits + 1 : 0;
+            if (fits > 60) iv--, slow = iv == 1 ? 0.5f : 1.0f, fits = 0;
+        }
+        {   // ... and a try at 30 fps every few seconds at 20: there the GPU has room, its governor lowers the clock until
+            // the frame fills it, and the work measured at 20 (27-40 ms) never fell under the 26 above although at 30 the
+            // same frames fit (#374: ~15 s at 20 after each menu). A try that falls back within 5 s doubles the wait (4 s
+            // up to 32 s); 10 s kept at 30 brings it back to 4.
+            static uint64_t at3_since, tried_at, wait_ns = 4000000000ull;
+            if (iv == 3 && g_vfr_iv != 3) at3_since = now;
+            if (iv == 3 && tried_at && now - tried_at < 5000000000ull && g_vfr_iv == 2) {
+                if (wait_ns < 32000000000ull) wait_ns *= 2;
+                tried_at = 0;
             }
+            if (iv == 2 && tried_at && now - tried_at > 10000000000ull) wait_ns = 4000000000ull, tried_at = 0;
+            if (iv == 3 && g_vfr_iv == 3 && fps_mode_now() != 3 && !no_escape && !old_rules && at3_since &&
+                now - at3_since > wait_ns && w > 0 && w < 45.0) {
+                char clk[48] = "";
+#ifdef __ANDROID__
+                {   // (the GPU's clock and cap there, when the system lets the app read them: platform/android.c)
+                    extern void plat_gpu_clock_mhz(int *now_mhz, int *cap_mhz);
+                    int g, cap;
+                    plat_gpu_clock_mhz(&g, &cap);
+                    if (g > 0) snprintf(clk, sizeof clk, ", GPU %d MHz (cap %d)", g, cap);
+                }
 #endif
-            LOG("[framepace] 20 fps for %.0f s, work %.1f ms%s: trying 30 again\n", (now - at3_since) / 1e9, w, clk);
-            iv = 2, slow = 1.0f, tried_at = now, at3_since = 0;
+                LOG("[framepace] 20 fps for %.0f s, work %.1f ms%s: trying 30 again\n", (now - at3_since) / 1e9, w, clk);
+                iv = 2, slow = 1.0f, tried_at = now, at3_since = 0;
+            }
         }
     }
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;
     touch_cam_frame(ratio);
-    VF(uint32_t, vfr, VFR_INTERVAL) = iv;
-    VF(uint8_t, vfr, VFR_CHANGED) = last_iv && iv != last_iv;
-    last_iv = g_vfr_iv = iv;
+    uint32_t out_iv = paused && framepace_target() >= 40 ? 2 : iv;
+    VF(uint32_t, vfr, VFR_INTERVAL) = out_iv;
+    VF(uint8_t, vfr, VFR_CHANGED) = last_iv && out_iv != last_iv;
+    last_iv = out_iv;
+    g_vfr_iv = iv;
     if (log_every > 0 && nframe++ % (uint64_t)log_every == 0)
         LOG("[framepace] target %d fps, %.2f ms since the last update (avg %.2f), ratio %.3f, interval %u, owed "
             "%.2f ms%s%s\n", framepace_target(), s * 1e3, smooth * 1e3, ratio, iv, (real - given) * 1e3,

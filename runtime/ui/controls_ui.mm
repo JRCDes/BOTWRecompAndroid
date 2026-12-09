@@ -137,7 +137,7 @@ static void touch_layout_draw(void) {
         direct = g_settings.touch_cam_direct;
         if (direct) {
             pct_row("Camera sensitivity", &g_settings.touch_cam_sens, 25, 400, NULL);
-            pct_row("Vertical sensitivity", &g_settings.touch_cam_sens_y, 25, 200, NULL);
+            pct_row("Vertical sensitivity", &g_settings.touch_cam_sens_y, 25, 400, NULL);
         }
     }
     if (drags && !direct) pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
@@ -223,6 +223,27 @@ extern "C" void controls_bindings_draw(float scale) {
                                 BIND_RS_LEFT, BIND_RS_RIGHT};
     if (!keys) {  // (a row each: the Switch input, the button bound to it; a tap waits for the new button)
         opt_group_end();
+#ifdef __ANDROID__
+        opt_section("Camera");
+        if (!touch_cam_supported()) opt_disable_next();
+        pct_row("Camera sensitivity", &g_settings.cam_stick_sens, 50, 400,
+                "Multiplies the right stick's horizontal camera speed beyond BOTW's built-in Very Fast option (up to 400%). "
+                "Supports 1.8.2 and 1.9.0.");
+        if (!touch_cam_supported()) opt_disable_next();
+        pct_row("Vertical sensitivity", &g_settings.cam_stick_sens_y, 50, 400,
+                "Multiplies vertical right-stick camera speed independently (up to 400%).");
+        if (!touch_cam_supported()) opt_disable_next();
+        pct_row("Aim sensitivity (bow / scope)", &g_settings.cam_stick_aim, 25, 300,
+                "Right-stick camera speed while aiming a bow, rune, throw, or Sheikah scope.");
+        if (!touch_cam_supported()) opt_disable_next();
+        {
+            static const char *const curve_names[] = {"Stock (squared)", "Responsive", "Linear"};
+            if (opt_choice("Stick response curve", &g_settings.cam_stick_curve, curve_names, 3, 0,
+                           "Stock: Switch's squared curve. Responsive: quicker small/mid stick turns. Linear: 1:1 response."))
+                settings_save();
+        }
+        opt_group_end();
+#endif
         if (msg[0]) ui::notice(msg);
         opt_section("Bindings");
         for (int slot : order) {

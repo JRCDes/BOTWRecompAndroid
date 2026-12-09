@@ -15,6 +15,7 @@
 #include "paths.h"
 #include "romfs_build.h"
 #include "rt.h"
+#include "settings.h"
 
 static pthread_mutex_t g_rom_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_names_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -53,7 +54,8 @@ static struct {
 static bool want_rom_path(const char *p) {
     return !strncmp(p, "UI/MapTex/MainField/MapTex1_", 28) ||
            !strncmp(p, "UI/StockItem/", 13) ||
-           !strncmp(p, "Pack/Bootup_", 12);
+           !strncmp(p, "Pack/Bootup_", 12) ||
+           !strcmp(p, "Pack/Bootup.pack");
 }
 
 static void add_rom_entry(void *ud, const char *path, uint64_t off, uint64_t size) {
@@ -332,7 +334,7 @@ static bool bntx_decode_argb(const uint8_t *f, size_t n, int *out_w, int *out_h,
                     pal[3] = lerp_argb(pal[0], pal[1], 1, 2, 3);
                 } else {
                     pal[2] = lerp_argb(pal[0], pal[1], 1, 1, 2);
-                    pal[3] = 0xFF000000u;
+                    pal[3] = 0x00000000u;
                 }
                 for (uint32_t py = 0; py < 4 && by * 4u + py < h; py++) {
                     for (uint32_t px = 0; px < 4 && bx * 4u + px < w; px++) {
@@ -425,13 +427,147 @@ bool thor_decode_item_icon(const char *actor, int *out_w, int *out_h, uint32_t *
     *out_w = *out_h = 0;
     *out_argb = NULL;
     char key[96];
-    snprintf(key, sizeof key, "ico_%s.bin", actor);
+    snprintf(key, sizeof key, "ico2_%s.bin", actor);
     if (cache_read_argb(key, out_w, out_h, out_argb)) return true;
 
     char rel[128];
     snprintf(rel, sizeof rel, "UI/StockItem/%s.sbitemico", actor);
     if (!decode_romfs_bntx(rel, 144, out_w, out_h, out_argb)) return false;
     cache_write_argb(key, *out_w, *out_h, *out_argb);
+    return true;
+}
+
+static bool beco_lookup_row_x(const uint8_t *d, size_t b0, size_t b1, int x_target, int row_len, uint16_t *out_val) {
+    if (b1 <= b0 || row_len <= 0) return false;
+    if (x_target < 0) x_target = 0;
+    if (x_target >= row_len) x_target = row_len - 1;
+    int acc = 0;
+    for (size_t p = b0; p + 4 <= b1; p += 4) {
+        uint16_t v = rd16le(d + p);
+        uint16_t l = rd16le(d + p + 2);
+        acc += (int)l;
+        if (acc > x_target) { *out_val = v; return true; }
+    }
+    return false;
+}
+
+static int *parse_map_tower_beco(const uint8_t *d, size_t n, int dim) {
+    if (!d || n < 16 || dim <= 0 || dim > 512) return NULL;
+    if (rd32le(d) != 0x00112233u) return NULL;
+    uint32_t num_rows = rd32le(d + 4);
+    uint32_t divisor = rd32le(d + 8);
+    if (num_rows < 2 || num_rows > 20000 || divisor < 1 || divisor > 1000) return NULL;
+    size_t rows_off = 0x10u + (size_t)num_rows * 4u;
+    if (rows_off >= n) return NULL;
+
+    uint16_t min_id = 0xFFFFu, max_id = 0;
+    for (uint32_t r = 0; r + 1 < num_rows; r++) {
+        uint32_t o0 = rd32le(d + 0x10u + (size_t)r * 4u);
+        uint32_t o1 = rd32le(d + 0x10u + (size_t)(r + 1u) * 4u);
+        if (o1 <= o0) continue;
+        size_t b0 = rows_off + (size_t)o0 * 2u;
+        size_t b1 = rows_off + (size_t)o1 * 2u;
+        if (b0 >= n) continue;
+        if (b1 > n) b1 = n;
+        for (size_t p = b0; p + 4 <= b1; p += 4) {
+            uint16_t v = rd16le(d + p);
+            if (v <= 32u) {
+                if (v < min_id) min_id = v;
+                if (v > max_id) max_id = v;
+            }
+        }
+    }
+    if (max_id < min_id) return NULL;
+    uint16_t shift = (min_id == 1u && max_id == 15u) ? 1u : 0u;
+
+    int *row_lens = (int *)calloc((size_t)(num_rows - 1u), sizeof(int));
+    int *grid = (int *)malloc((size_t)dim * (size_t)dim * sizeof(int));
+    if (!row_lens || !grid) { free(row_lens); free(grid); return NULL; }
+    for (uint32_t r = 0; r + 1 < num_rows; r++) {
+        uint32_t o0 = rd32le(d + 0x10u + (size_t)r * 4u);
+        uint32_t o1 = rd32le(d + 0x10u + (size_t)(r + 1u) * 4u);
+        if (o1 <= o0) continue;
+        size_t b0 = rows_off + (size_t)o0 * 2u;
+        size_t b1 = rows_off + (size_t)o1 * 2u;
+        if (b0 >= n) continue;
+        if (b1 > n) b1 = n;
+        int len = 0;
+        for (size_t p = b0; p + 4 <= b1; p += 4) len += (int)rd16le(d + p + 2);
+        row_lens[r] = len;
+    }
+
+    for (int iz = 0; iz < dim; iz++) {
+        float pos_z = -5000.0f + (((float)iz + 0.5f) / (float)dim) * 10000.0f;
+        float cz = pos_z < -4000.0f ? -4000.0f : pos_z > 4000.0f ? 4000.0f : pos_z;
+        int zi = (int)(cz + 4000.0f + 0.5f) / (int)divisor;
+        uint32_t r = zi < 0 ? 0u : zi > (int)(num_rows - 2u) ? (num_rows - 2u) : (uint32_t)zi;
+        int rl = row_lens[r];
+        uint32_t o0 = rd32le(d + 0x10u + (size_t)r * 4u);
+        uint32_t o1 = rd32le(d + 0x10u + (size_t)(r + 1u) * 4u);
+        size_t b0 = rows_off + (size_t)o0 * 2u;
+        size_t b1 = rows_off + (size_t)o1 * 2u;
+        if (b1 > n) b1 = n;
+        for (int ix = 0; ix < dim; ix++) {
+            float pos_x = -5000.0f + (((float)ix + 0.5f) / (float)dim) * 10000.0f;
+            int out_id = -1;
+            if (rl > 0 && b0 < b1) {
+                int x_tgt = (int)(((pos_x + 5000.0f) / 10000.0f) * (float)rl);
+                uint16_t raw = 0xFFFFu;
+                if (beco_lookup_row_x(d, b0, b1, x_tgt, rl, &raw) && raw >= shift && (raw - shift) < 15u)
+                    out_id = (int)(raw - shift);
+            }
+            grid[(size_t)iz * (size_t)dim + (size_t)ix] = out_id;
+        }
+    }
+    free(row_lens);
+    return grid;
+}
+
+bool thor_decode_tower_regions(int dim, int **out_grid) {
+    if (dim <= 0 || dim > 512 || !out_grid) return false;
+    *out_grid = NULL;
+    char key[64];
+    snprintf(key, sizeof key, "tower_reg_%d.bin", dim);
+    int cw = 0, ch = 0;
+    uint32_t *cached = NULL;
+    if (cache_read_argb(key, &cw, &ch, &cached)) {
+        if (cw == dim && ch == dim) { *out_grid = (int *)cached; return true; }
+        free(cached);
+    }
+
+    size_t pack_sz = 0;
+    uint8_t *pack_buf = read_rom_file("Pack/Bootup.pack", &pack_sz);
+    if (!pack_buf) return false;
+
+    size_t dec_pack_n = 0;
+    uint8_t *dec_pack = (pack_sz >= 16 && !memcmp(pack_buf, "Yaz0", 4))
+                            ? yaz0_decompress(pack_buf, pack_sz, &dec_pack_n) : NULL;
+    const uint8_t *sbuf = dec_pack ? dec_pack : pack_buf;
+    size_t ssz = dec_pack ? dec_pack_n : pack_sz;
+
+    int *grid = NULL;
+    SarcArchive bootup;
+    if (sarc_read(sbuf, ssz, false, &bootup)) {
+        const SarcFile *tf = NULL;
+        for (int i = 0; i < bootup.count; i++) {
+            if (!strcmp(bootup.files[i].name, "Ecosystem/MapTower.beco")) {
+                tf = &bootup.files[i];
+                break;
+            }
+        }
+        if (tf && tf->data && tf->size >= 16) {
+            size_t dec_b_n = 0;
+            uint8_t *dec_b = !memcmp(tf->data, "Yaz0", 4) ? yaz0_decompress(tf->data, tf->size, &dec_b_n) : NULL;
+            grid = parse_map_tower_beco(dec_b ? dec_b : tf->data, dec_b ? dec_b_n : tf->size, dim);
+            free(dec_b);
+        }
+        sarc_free(&bootup);
+    }
+    free(dec_pack);
+    free(pack_buf);
+    if (!grid) return false;
+    cache_write_argb(key, dim, dim, (const uint32_t *)grid);
+    *out_grid = grid;
     return true;
 }
 
@@ -555,9 +691,32 @@ static void parse_msbt_actor_names(const uint8_t *d, size_t n) {
     }
 }
 
+static const char *preferred_bootup_pack(void) {
+    const char *lang = settings_language();
+    if (!lang) return NULL;
+    static const struct { const char *code, *pack; } map[] = {
+        {"en-US", "Pack/Bootup_USen.pack"},
+        {"ja", "Pack/Bootup_JPja.pack"},
+        {"es", "Pack/Bootup_EUes.pack"},
+        {"es-419", "Pack/Bootup_USes.pack"},
+        {"fr", "Pack/Bootup_EUfr.pack"},
+        {"fr-CA", "Pack/Bootup_USfr.pack"},
+        {"de", "Pack/Bootup_EUde.pack"},
+        {"it", "Pack/Bootup_EUit.pack"},
+        {"nl", "Pack/Bootup_EUnl.pack"},
+        {"ru", "Pack/Bootup_EUru.pack"},
+        {"ko", "Pack/Bootup_KRko.pack"},
+        {"zh-Hans", "Pack/Bootup_CNzh.pack"},
+        {"zh-Hant", "Pack/Bootup_TWzh.pack"},
+        {"pt-BR", "Pack/Bootup_USpt.pack"},
+    };
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+        if (!strcmp(lang, map[i].code)) return map[i].pack;
+    return NULL;
+}
+
 static void ensure_names_loaded_locked(void) {
     if (g_names.tried) return;
-    g_names.tried = true;
     static const char *const k_packs[] = {
         "Pack/Bootup_USen.pack", "Pack/Bootup_EUen.pack",
         "Pack/Bootup_USes.pack", "Pack/Bootup_EUes.pack",
@@ -566,17 +725,27 @@ static void ensure_names_loaded_locked(void) {
         "Pack/Bootup_EUnl.pack", "Pack/Bootup_EUru.pack",
         "Pack/Bootup_JPja.pack", "Pack/Bootup_CNzh.pack",
         "Pack/Bootup_TWzh.pack", "Pack/Bootup_KRko.pack",
+        "Pack/Bootup_USpt.pack",
     };
     uint8_t *pack_buf = NULL;
     size_t pack_sz = 0;
-    for (size_t i = 0; i < sizeof(k_packs) / sizeof(k_packs[0]); i++) {
+    const char *pref = preferred_bootup_pack();
+    if (pref) pack_buf = read_rom_file(pref, &pack_sz);
+    for (size_t i = 0; !pack_buf && i < sizeof(k_packs) / sizeof(k_packs[0]); i++) {
+        if (pref && !strcmp(pref, k_packs[i])) continue;
         pack_buf = read_rom_file(k_packs[i], &pack_sz);
-        if (pack_buf) break;
     }
     if (!pack_buf) return;
+    g_names.tried = true;
+
+    size_t dec_pack_n = 0;
+    uint8_t *dec_pack = (pack_sz >= 16 && !memcmp(pack_buf, "Yaz0", 4))
+                            ? yaz0_decompress(pack_buf, pack_sz, &dec_pack_n) : NULL;
+    const uint8_t *pbuf = dec_pack ? dec_pack : pack_buf;
+    size_t psz = dec_pack ? dec_pack_n : pack_sz;
 
     SarcArchive bootup;
-    if (!sarc_read(pack_buf, pack_sz, false, &bootup)) { free(pack_buf); return; }
+    if (!sarc_read(pbuf, psz, false, &bootup)) { free(dec_pack); free(pack_buf); return; }
     SarcFile *msg_ssarc = NULL;
     for (int i = 0; i < bootup.count; i++) {
         if (!strncmp(bootup.files[i].name, "Message/Msg_", 12)) {
@@ -604,6 +773,7 @@ static void ensure_names_loaded_locked(void) {
         free(dec);
     }
     sarc_free(&bootup);
+    free(dec_pack);
     free(pack_buf);
     if (g_names.count > 1) qsort(g_names.entries, (size_t)g_names.count, sizeof(*g_names.entries), name_entry_cmp);
 }

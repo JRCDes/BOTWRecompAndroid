@@ -1328,6 +1328,64 @@ static void test_settings_migration_zero_and_reset(void) {
     remove(ini);
 }
 
+// 18. SetGyroscopeZeroDriftMode, phone micro-drift gating, fast flick survival, accel spike immunity, and gyro_sens.
+static void test_zero_drift_adaptive_fuse_and_sens(void) {
+    g_settings.motion = true;
+    g_settings.motion_source = 1;
+    g_settings.motion_flat = false;
+    g_settings.gyro_sens = 1.0f;
+    g_display_orientation = SDL_ORIENTATION_LANDSCAPE;  // turns == 1
+
+    // Call nn::hid::SetGyroscopeZeroDriftMode(&handle, &mode) with Tight(2).
+    uint32_t handle = 0x103;
+    int32_t tight = 2;
+    Cpu c;
+    memset(&c, 0, sizeof c);
+    c.x[0] = (uintptr_t)&handle;
+    c.x[1] = (uintptr_t)&tight;
+    hid_sixaxis_drift(&c);
+    assert(m_zero_drift_mode == 2);
+
+    const float g = 9.80665f;
+    uint64_t t = 1000000000ull;
+    push_phone_sensor(SDL_SENSOR_ACCEL, g, 0.0f, 0.0f, t, t);  // level upright
+
+    // Even before bias.ready, handheld micro-noise/creep <= 0.011 rad/s produces zero accumulated drift.
+    for (int i = 0; i < 60; i++) {
+        t += 10000000ull;
+        push_phone_sensor(SDL_SENSOR_GYRO, 0.005f, -0.006f, 0.004f, t, t);
+    }
+    SixAxisState s0 = read_latest();
+    assert(fabsf(s0.gyro[0]) < 1e-5f && fabsf(s0.gyro[1]) < 1e-5f && fabsf(s0.gyro[2]) < 1e-5f);
+    assert(fabsf(s0.angle[0]) < 1e-4f && fabsf(s0.angle[1]) < 1e-4f && fabsf(s0.angle[2]) < 1e-4f);
+
+    // Fast horizontal flick about screen normal (3.2 rad/s, < 4.5 rad/s guard) must NOT be blacked out.
+    t += 10000000ull;
+    push_phone_sensor(SDL_SENSOR_GYRO, 0.0f, 0.0f, 3.2f, t, t);
+    SixAxisState flick = read_latest();
+    assert(fabsf(flick.gyro[1] + 3.2f / TURN) < 1e-3f);
+
+    // Linear accel shock (n = 1.24 G) must NOT pull dir off level during active play.
+    float pre_y2 = flick.dir[1][2];
+    for (int i = 0; i < 40; i++) {
+        t += 10000000ull;
+        push_phone_sensor(SDL_SENSOR_ACCEL, g, 0.73f * g, 0.0f, t, t);  // |a| = ~1.24 G
+        push_phone_sensor(SDL_SENSOR_GYRO, 0.0f, 0.0f, 0.0f, t, t);
+    }
+    SixAxisState shock = read_latest();
+    assert(fabsf(shock.dir[1][2] - pre_y2) < 0.01f);
+
+    // gyro_sens = 1.5f scales gyro/angle by 1.5x while keeping dir physically level (no gravity rebound).
+    motion_reset();
+    g_settings.gyro_sens = 1.5f;
+    t += 20000000ull;
+    push_phone_sensor(SDL_SENSOR_ACCEL, g, 0.0f, 0.0f, t, t);
+    push_phone_sensor(SDL_SENSOR_GYRO, 0.0f, -0.5f, 0.0f, t, t);  // pitch nose-up at 0.5 rad/s
+    SixAxisState scaled = read_latest();
+    assert(fabsf(scaled.gyro[0] - (0.75f / TURN)) < 1e-3f);
+    assert(fabsf(scaled.dir[1][2]) < 0.05f);  // physical attitude follows unscaled 0.5 rad/s * 5ms, not 1.5x
+}
+
 static void run_isolated(const char *name, void (*fn)(void)) {
 #ifndef _WIN32
     pid_t pid = fork();
@@ -1372,6 +1430,7 @@ int main(void) {
     run_isolated("nintendo_axes_composition_and_orphan_window", test_nintendo_axes_composition_and_orphan_window);
     run_isolated("legacy_axes_migration", test_legacy_axes_migration);
     run_isolated("settings_migration_zero_and_reset", test_settings_migration_zero_and_reset);
+    run_isolated("zero_drift_adaptive_fuse_and_sens", test_zero_drift_adaptive_fuse_and_sens);
     puts("PASS: all motion regression tests");
     return 0;
 }

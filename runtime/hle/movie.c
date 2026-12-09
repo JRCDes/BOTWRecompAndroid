@@ -401,8 +401,10 @@ static void ex_get_track_config(Cpu *c) {
                               p->codec_id == AV_CODEC_ID_VP8 ? "video/x-vnd.on2.vp8" : "video/avc");
         md_set_int(m, "width", p->width);
         md_set_int(m, "height", p->height);
-        int fps = s->avg_frame_rate.den ? s->avg_frame_rate.num / s->avg_frame_rate.den : 30;
-        md_set_int(m, "frame-rate", fps ? fps : 30);
+        int fps = s->avg_frame_rate.den
+                ? (int)(((int64_t)s->avg_frame_rate.num + s->avg_frame_rate.den / 2) / s->avg_frame_rate.den)
+                : 30;
+        md_set_int(m, "frame-rate", fps > 0 ? fps : 30);
     } else {
         md_set_str(m, "mime", p->codec_id == AV_CODEC_ID_VORBIS ? "audio/vorbis" : "audio/mp4a-latm");
         md_set_int(m, "sample-rate", p->sample_rate);

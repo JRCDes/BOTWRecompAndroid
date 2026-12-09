@@ -997,6 +997,46 @@ typedef struct APerformanceHintSession APerformanceHintSession;
 // core runs at the same clock).
 static cpu_set_t g_all_cores;
 static bool g_pinned;
+static long g_cpu_mhz[64], g_cpu_min_mhz, g_cpu_best_mhz;
+static int g_cpu_count, g_cpu_non_little, g_cpu_best_count;
+static pthread_once_t g_cpu_topo_once = PTHREAD_ONCE_INIT;
+
+static void init_cpu_topology(void) {
+    long best = 0, low = 0;
+    int n = 0;
+    for (int c = 0; c < CPU_SETSIZE && c < 64; c++) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        FILE *f = fopen(path, "re");
+        if (!f) continue;
+        if (fscanf(f, "%ld", &g_cpu_mhz[c]) != 1) g_cpu_mhz[c] = 0;
+        fclose(f);
+        if (g_cpu_mhz[c] > best) best = g_cpu_mhz[c];
+        if (g_cpu_mhz[c] > 0 && (!low || g_cpu_mhz[c] < low)) low = g_cpu_mhz[c];
+        n = c + 1;
+    }
+    int nl = 0, bc = 0;
+    for (int c = 0; c < n; c++) {
+        if (g_cpu_mhz[c] > low) nl++;
+        if (best && g_cpu_mhz[c] == best) bc++;
+    }
+    g_cpu_count = n;
+    g_cpu_min_mhz = low;
+    g_cpu_best_mhz = best;
+    g_cpu_non_little = nl;
+    g_cpu_best_count = bc;
+}
+
+static void build_perf_mask(cpu_set_t *set, bool include_mid, int *count_out) {
+    pthread_once(&g_cpu_topo_once, init_cpu_topology);
+    CPU_ZERO(set);
+    int k = 0;
+    for (int c = 0; c < g_cpu_count; c++) {
+        bool take = include_mid ? (g_cpu_mhz[c] > g_cpu_min_mhz) : (g_cpu_best_mhz && g_cpu_mhz[c] == g_cpu_best_mhz);
+        if (take) { CPU_SET(c, set); k++; }
+    }
+    *count_out = k;
+}
 
 // LARECOMP_UCLAMP_MIN=<1-1024> (a test, issue #41): a utilization floor for every thread that starts here (the game's,
 // the render thread, audio), so the governor runs their cores at least at that share of their top clock, however
@@ -1027,37 +1067,42 @@ static void uclamp_min_thread(void) {
         LOG("[android] uclamp.min %d for the game's threads: %s\n", want, r ? strerror(errno) : "ok");
 }
 
-// The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
-// cores. Left to the scheduler on a Galaxy Tab A9+ (Snapdragon 695: 2 x A78, 6 x A55) it sat on a little core,
-// 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
-// (vulkan/exec.c vk_low_ram - the weak phones); LARECOMP_RENDER_BIG=1 / 0.
+// The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on fast cores.
+// Left to the scheduler on heterogeneous big+little SoCs, it can sit on a little core (2.0 GHz vs 2.8-3.3 GHz).
+// On 1+4+3 / >=4-fast-core SoCs (e.g. Snapdragon 8 Gen 2), use all non-little cores so render & main don't fight over 1 prime core.
 void plat_render_thread_pin(void) {
     const char *e = getenv("LARECOMP_RENDER_BIG");
     extern bool vk_low_ram(void);
-    if (e ? !atoi(e) : !vk_low_ram()) return;
-    long best = 0, mhz[64] = {0};
-    int n = 0;
-    for (int c = 0; c < 64; c++) {
-        char path[96];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
-        FILE *f = fopen(path, "re");
-        if (!f) continue;
-        if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0;
-        fclose(f);
-        if (mhz[c] > best) best = mhz[c];
-        n = c + 1;
-    }
+    pthread_once(&g_cpu_topo_once, init_cpu_topology);
+    bool auto_on = vk_low_ram() || g_cpu_non_little >= 4;
+    if (e ? !atoi(e) : !auto_on) return;
+    bool use_non_little = !vk_low_ram() && g_cpu_non_little >= 4;
     cpu_set_t set;
-    CPU_ZERO(&set);
     int k = 0;
-    for (int c = 0; c < n; c++)
-        if (mhz[c] == best) {
-            CPU_SET(c, &set);
-            k++;
-        }
-    if (!best || k == 0 || k == n) return;
+    build_perf_mask(&set, use_non_little, &k);
+    if (k <= 0 || k == g_cpu_count) return;
     int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] render thread on the %d fastest cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
+    LOG("[android] render thread on %d %s cores (%ld-%ld MHz): %s\n", k,
+        use_non_little ? "fast" : "fastest",
+        (use_non_little ? g_cpu_min_mhz + 1 : g_cpu_best_mhz) / 1000, g_cpu_best_mhz / 1000,
+        r ? strerror(errno) : "ok");
+}
+
+void plat_guest_thread_pin(void) {
+    if (getenv("LARECOMP_PIN")) return;
+    const char *e = getenv("LARECOMP_ALLOW_LITTLE");
+    if (e && atoi(e)) return;
+    pthread_once(&g_cpu_topo_once, init_cpu_topology);
+    if (g_cpu_non_little < 4 || g_cpu_non_little == g_cpu_count) return;
+    cpu_set_t set;
+    int k = 0;
+    build_perf_mask(&set, true, &k);
+    if (k < 4 || k == g_cpu_count) return;
+    int r = sched_setaffinity(0, sizeof set, &set);
+    static atomic_int logged;
+    if (!atomic_exchange(&logged, 1))
+        LOG("[android] game threads off little cores (%d fast cores up to %ld MHz): %s\n", k,
+            g_cpu_best_mhz / 1000, r ? strerror(errno) : "ok");
 }
 
 void plat_thread_unpin(void) {
@@ -1066,32 +1111,18 @@ void plat_thread_unpin(void) {
 }
 
 static void pin_to_fastest_cores(void) {
-    if (!getenv("LARECOMP_PIN")) return;
-    long best = 0, mhz[CPU_SETSIZE] = {0};
-    int n = 0;
-    for (int c = 0; c < CPU_SETSIZE && c < 64; c++) {
-        char path[96];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
-        FILE *f = fopen(path, "re");
-        if (!f) continue;
-        if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0;
-        fclose(f);
-        if (mhz[c] > best) best = mhz[c];
-        n = c + 1;
+    if (!getenv("LARECOMP_PIN")) {
+        plat_guest_thread_pin();
+        return;
     }
     cpu_set_t set;
-    CPU_ZERO(&set);
     int k = 0;
-    for (int c = 0; c < n; c++)
-        if (mhz[c] == best) {
-            CPU_SET(c, &set);
-            k++;
-        }
-    if (!best || k == 0 || k == n) return;  // (one cluster: nothing to pick)
+    build_perf_mask(&set, false, &k);
+    if (!g_cpu_best_mhz || k == 0 || k == g_cpu_count) return;  // (one cluster: nothing to pick)
     if (sched_getaffinity(0, sizeof g_all_cores, &g_all_cores)) return;
     g_pinned = true;  // (before: a thread started from here from now on goes back to g_all_cores)
     int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] presenting thread on the %d fastest cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
+    LOG("[android] presenting thread on the %d fastest cores (%ld MHz): %s\n", k, g_cpu_best_mhz / 1000, r ? strerror(errno) : "ok");
 }
 
 // One session for both threads by default (the presenting thread and the render thread; LARECOMP_ADPF_SPLIT=1 for

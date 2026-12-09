@@ -451,16 +451,31 @@ static void fan_update(float fx, float fy) {  // (t_lock held) the runes shown a
     fan_sel = s < 0 ? 0 : s >= fan_n ? fan_n - 1 : s;
 }
 
-// (t_lock held) stepping the game's wheel to rune_goal: d-pad up held, then as many flicks as the goal is places away
-// in the wheel (the player's runes, in order) - the game's selection flag changes only once the wheel closes, so it
-// can't be watched on the way - a moment more, then let go
+// (t_lock held) stepping a quick-select wheel (TB_UP rune, TB_RIGHT weapon, TB_LEFT shield): hold its button, flick
+// the right stick as many places away, wait to commit, then release (and optionally tap L for runes)
 static int goal_steps;
+static int goal_btn_bit = -1;
+static bool goal_activate_l;
 static bool goal_step(uint64_t now) {
-    if (rune_goal < 0) return false;
-    if (now - goal_start > 4000) { rune_goal = -1; return false; }  // (safety)
+    if (goal_btn_bit < 0 && rune_goal >= 0) goal_btn_bit = TB_UP;
+    if (goal_btn_bit < 0) return false;
+    if (menu_input_captured() || now - goal_start > 4500) {
+        rune_goal = -1;
+        goal_btn_bit = -1;
+        goal_activate_l = false;
+        g_touch_rx = 0;
+        return false;
+    }
     if (goal_steps == 0) {
-        if (!goal_done) goal_done = now + 250;
-        if (now >= goal_done) { rune_goal = -1; g_touch_rx = 0; return false; }
+        if (!goal_done) goal_done = (now < flick_until ? flick_until : now) + 220;
+        if (now >= goal_done) {
+            if (goal_activate_l) pulse_until[TB_L] = now + PULSE_MS;
+            rune_goal = -1;
+            goal_btn_bit = -1;
+            goal_activate_l = false;
+            g_touch_rx = 0;
+            return false;
+        }
     } else if (now - goal_start > 250 && now >= flick_gap_until) {  // (the wheel open first)
         flick_dir = goal_steps > 0 ? 1 : -1;
         goal_steps -= flick_dir;
@@ -480,7 +495,7 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     int aim = -1;  // (icon layout) the finger whose drag tilts the right stick: the bow, throw, weapon, shield
     int wheel = -1;  // (the power's, held into the rune wheel: wheel_steps)
     bool wheel_start = false;
-    if (icons_on) rune_now = gdt_rune(&runes_owned);
+    if (icons_on && goal_btn_bit < 0) rune_now = gdt_rune(&runes_owned);
     fan_open = false;
     bow_held = bow_drawn = false;
     int pick = -1;  // (a picker's finger: its drag picks, before the bow's aims)
@@ -511,7 +526,7 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     if (surf_a_at && now >= surf_a_at) pulse_until[TB_A] = now + PULSE_MS, surf_a_at = 0;  // (shield surfing: A in the air)
     for (int i = 0; i < 16; i++) if (pulse_until[i] > now) b |= 1ull << i;
     bool goal = goal_step(now);
-    if (goal) b |= 1ull << TB_UP;
+    if (goal && goal_btn_bit >= 0 && goal_btn_bit < 16) b |= 1ull << goal_btn_bit;
     g_touch_buttons = b;
     // (a picker or the rune wheel held: the right stick is theirs)
     cam_busy = goal || wheel >= 0 || pick >= 0;
@@ -553,7 +568,8 @@ static bool icon_release(int f, bool cancelled) {  // (t_lock held)
         if (!fingers[f].wheel && !cancelled && nfp_reader_state() == 1) { fan_open = false; return true; }
         if (!fingers[f].wheel && !cancelled) pulse_until[TB_L] = now + PULSE_MS;
         if (fingers[f].wheel && fan_open && !cancelled && fan_sel >= 0 && fan_items[fan_sel] != rune_now) {  // (the fan's pick)
-            rune_goal = fan_items[fan_sel], goal_start = now, goal_done = 0, flick_until = flick_gap_until = 0;
+            rune_goal = fan_items[fan_sel], goal_btn_bit = TB_UP, goal_activate_l = false;
+            goal_start = now, goal_done = 0, flick_until = flick_gap_until = 0;
             goal_steps = wheel_place(rune_goal) - wheel_place(rune_now);
             fprintf(stderr, "[touch] rune fan: %d -> %d (%d steps)\n", rune_now, rune_goal, goal_steps);
         }
@@ -567,7 +583,7 @@ static bool icon_release(int f, bool cancelled) {  // (t_lock held)
     return false;
 }
 
-static void release_all(void) {
+static void release_all(bool cancel_goal = true) {
     pthread_mutex_lock(&t_lock);
     bool voice_held = false;
     for (int i = 0; i < nfingers; i++) voice_held |= fingers[i].ctl == C_VOICE;
@@ -575,9 +591,11 @@ static void release_all(void) {
     stick_release(0);
     stick_release(1);
     memset(pulse_until, 0, sizeof pulse_until), surf_a_at = 0;
-    aiming = false, fan_open = false, rune_goal = -1, cam_busy = false;
+    aiming = false, fan_open = false, cam_busy = false;
+    if (cancel_goal) rune_goal = -1, goal_btn_bit = -1, goal_activate_l = false, g_touch_rx = 0, g_touch_ry = 0;
     touch_cam_reset();
-    g_touch_buttons = 0;
+    if (!cancel_goal && goal_btn_bit >= 0 && goal_btn_bit < 16) g_touch_buttons = 1ull << goal_btn_bit;
+    else g_touch_buttons = 0;
     pthread_mutex_unlock(&t_lock);
     if (voice_held) coop_voice_touch_input(-1);
 }
@@ -592,10 +610,10 @@ static void mode_check(void) {
         pthread_mutex_lock(&t_lock);
         for (int i = 0; i < nfingers; i++) held |= fingers[i].ctl >= C_ICON && fingers[i].ctl < C_ICON + I_N;
         pthread_mutex_unlock(&t_lock);
-        if (held || rune_goal >= 0 || SDL_GetTicks() < keep_icons_until) return;  // (also the fan stepping the wheel)
+        if (held || rune_goal >= 0 || goal_btn_bit >= 0 || SDL_GetTicks() < keep_icons_until) return;  // (also the fan stepping the wheel)
     }
-    if (m && rune_goal < 0) keep_icons_until = 0;  // (back in the world: the picker has closed)
-    if (m != icons_on) release_all(), icons_on = m;
+    if (m && rune_goal < 0 && goal_btn_bit < 0) keep_icons_until = 0;  // (back in the world: the picker has closed)
+    if (m != icons_on) release_all(false), icons_on = m;
 }
 
 // The on-screen controls are up (no controller, the setting on): the game's minimap group goes up to the top right,
@@ -731,7 +749,10 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (n == 3) g_debug_frame_request = 1, fprintf(stderr, "[touch] debug frame requested\n");
     }
     if (!editing && !menu_input_captured() && overlay_drag(e, e->tfinger.x * disp_w, e->tfinger.y * disp_h)) return true;
-    if (!editing && (menu_input_captured() || !g_settings.touch_controls || hide_auto)) { release_all(); return false; }  // (the menu's clicks)
+    if (!editing && (menu_input_captured() || !g_settings.touch_controls || hide_auto)) {
+        release_all(menu_input_captured());
+        return false;  // (the menu's clicks)
+    }
     used = true;
     float x = e->tfinger.x * disp_w, y = e->tfinger.y * disp_h;
     mode_check();
@@ -1133,6 +1154,53 @@ static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU3
         }
     }
     (void)op;
+}
+
+extern "C" bool touch_companion_select_rune(int rune, bool activate_after) {
+    if (rune < 0 || rune >= 8) return false;
+    uint32_t owned = 0;
+    int cur = gdt_rune(&owned);
+    if (cur < 0 || !(owned >> rune & 1)) return false;
+    uint64_t now = SDL_GetTicks();
+    pthread_mutex_lock(&t_lock);
+    runes_owned = owned;
+    rune_now = cur;
+    if (cur == rune) {
+        if (activate_after) pulse_until[TB_L] = now + PULSE_MS;
+        pthread_mutex_unlock(&t_lock);
+        return true;
+    }
+    rune_goal = rune;
+    goal_btn_bit = TB_UP;
+    goal_activate_l = activate_after;
+    goal_start = now;
+    goal_done = 0;
+    flick_until = flick_gap_until = 0;
+    goal_steps = wheel_place(rune) - wheel_place(cur);
+    pthread_mutex_unlock(&t_lock);
+    return true;
+}
+
+extern "C" void touch_companion_activate_rune(void) {
+    uint64_t now = SDL_GetTicks();
+    pthread_mutex_lock(&t_lock);
+    pulse_until[TB_L] = now + PULSE_MS;
+    pthread_mutex_unlock(&t_lock);
+}
+
+extern "C" bool touch_companion_quick_wheel(int dir_kind, int steps) {
+    if (dir_kind != 0 && dir_kind != 1) return false;
+    uint64_t now = SDL_GetTicks();
+    pthread_mutex_lock(&t_lock);
+    rune_goal = -1;
+    goal_btn_bit = (dir_kind == 0) ? TB_RIGHT : TB_LEFT;
+    goal_activate_l = false;
+    goal_start = now;
+    goal_done = 0;
+    flick_until = flick_gap_until = 0;
+    goal_steps = steps;
+    pthread_mutex_unlock(&t_lock);
+    return true;
 }
 
 // Drawn with the in-game overlay (ui/menu.mm menu_render), between ImGui's NewFrame and Render.

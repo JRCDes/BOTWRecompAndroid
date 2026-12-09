@@ -1303,7 +1303,10 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     static float asked = -1;
     static int asked_high = -1;
     int mode_now = fps_mode_now();
-    float want = mode_now == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
+    extern bool framepace_on(void);
+    extern int framepace_target(void);
+    int btw = mode_now == 4 ? vk_between_target() : 0;
+    float want = mode_now == 4 && btw != 30 && (!framepace_on() || framepace_target() == btw) ? (float)btw : 0.0f;
     bool fg = false;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh

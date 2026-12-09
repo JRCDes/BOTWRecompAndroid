@@ -31,7 +31,7 @@ typedef struct {
 } SixAxisState;
 _Static_assert(sizeof(SixAxisState) == 0x60, "nn::hid::SixAxisSensorState");
 
-#define RING 32
+#define RING 64
 #define MAX_MOTION_PADS 16
 #define KP 0.5f       // the acceleration's pull on the attitude (rad/s per unit of error)
 #define TURN 6.2831853f
@@ -84,6 +84,7 @@ static SDL_JoystickID m_active_pad_id;
 static uint64_t m_active_pad_gyro_ns, m_active_pad_turn_ns;
 static int m_pad_axes_seen = -1;
 static int m_last_flat = -1, m_last_phone = -1;
+static int m_zero_drift_mode = 1;  // nn::hid::GyroscopeZeroDriftMode (0 Loose, 1 Standard, 2 Tight)
 
 static bool vec3_finite(const float v[3]) {
     return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
@@ -105,17 +106,23 @@ static void level_from(const float a[3]) {
     q_set = true;
 }
 
-// One step of the attitude: w (rad/s, the sensor's axes), pulled toward the measured down a
+// One step of the attitude: w (rad/s, the sensor's axes), pulled toward the measured down a.
+// Attenuate gravity correction during active aiming / linear acceleration so async or shaken accel does not pull dir off-axis and rebound.
 static void fuse(float w[3], const float a[3], float dt) {
     float qw = q[0], x = q[1], y = q[2], z = q[3];
     float n = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-    if (n > 0.75f && n < 1.25f) {  // (not while shaken)
+    float mag_err = fabsf(n - 1.0f);
+    if (n > 0.5f && mag_err < 0.15f) {  // (not while shaken or accelerating)
+        float w_mag = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+        float mag_scale = mag_err <= 0.04f ? 1.0f : (0.15f - mag_err) / 0.11f;
+        float rot_scale = w_mag <= 0.10f ? 1.0f : (w_mag >= 0.80f ? 0.05f : 1.0f - 0.95f * ((w_mag - 0.10f) / 0.70f));
+        float kp = KP * mag_scale * rot_scale;
         // the world's down seen from the sensor: -(R's third row)
         float vx = -2 * (x * z - qw * y), vy = -2 * (y * z + qw * x), vz = -(1 - 2 * (x * x + y * y));
         float ax = a[0] / n, ay = a[1] / n, az = a[2] / n;
-        w[0] += KP * (ay * vz - az * vy);
-        w[1] += KP * (az * vx - ax * vz);
-        w[2] += KP * (ax * vy - ay * vx);
+        w[0] += kp * (ay * vz - az * vy);
+        w[1] += kp * (az * vx - ax * vz);
+        w[2] += kp * (ax * vy - ay * vx);
     }
     q[0] += 0.5f * dt * (-x * w[0] - y * w[1] - z * w[2]);
     q[1] += 0.5f * dt * (qw * w[0] + y * w[2] - z * w[1]);
@@ -145,9 +152,10 @@ static void add_sample(const float w[3], const float accel[3], bool have_accel, 
     memset(s, 0, sizeof *s);
     s->delta_time = (int64_t)(dt * 1e9f);
     s->sampling_number = ++m_sampling;
+    float sens = g_settings.gyro_sens > 0.0f ? g_settings.gyro_sens : 1.0f;
     for (int i = 0; i < 3; i++) {
         s->accel[i] = m_last_accel[i];
-        s->gyro[i] = w[i] / TURN;
+        s->gyro[i] = (w[i] * sens) / TURN;
         m_angle[i] += s->gyro[i] * dt;
         s->angle[i] = m_angle[i];
     }
@@ -285,8 +293,8 @@ static void bias_update(GyroBias *b, const float d[3], const float accel[3], boo
         b->accel_count = 0;
         b->has_accel = true;
     }
-    const float stab_g = (close && !b->ready && !phone) ? 0.010f : (close ? tol_g : 0.008f);
-    const float stab_a = (close && !b->ready && !phone) ? 0.020f : (close ? tol_a : 0.015f);
+    const float stab_g = (close && !b->ready) ? (phone ? 0.011f : 0.010f) : (close ? tol_g : 0.008f);
+    const float stab_a = (close && !b->ready) ? 0.020f : (close ? tol_a : 0.015f);
     bool still = true;
     for (int i = 0; i < 3; i++) {
         float mean_g = (float)(b->sum[i] / b->count);
@@ -336,9 +344,25 @@ static void bias_update(GyroBias *b, const float d[3], const float accel[3], boo
             LOG("[motion] %s gyroscope resting bias updated: %.4f %.4f %.4f rad/s\n",
                 phone ? "phone" : "controller", b->bias[0], b->bias[1], b->bias[2]);
         }
-    } else if (elapsed > 3000000000ull && b->count >= 20 && dt > 0.0f) {
+    } else if (elapsed > 1500000000ull && b->count >= 20 && dt > 0.0f) {
         float alpha = fminf(dt * 0.25f, 0.05f);
         for (int i = 0; i < 3; i++) b->bias[i] += (d[i] - b->bias[i]) * alpha;
+    }
+}
+
+// Smooth radial zero-drift noise gate matching Switch nn::hid::GyroscopeZeroDriftMode (m_lock held).
+// Eliminates stationary MEMS micro-drift and hand tremor without axial snapping or blocking deliberate turns.
+static void apply_zero_drift(float w[3], bool phone, bool bias_ready) {
+    static const float mode_dz[3] = {0.003f, 0.006f, 0.009f};
+    int mode = m_zero_drift_mode >= 0 && m_zero_drift_mode <= 2 ? m_zero_drift_mode : 1;
+    float dz = mode_dz[mode] + (phone ? 0.002f : 0.0f) + (bias_ready ? 0.0f : 0.003f);
+    float mag = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    if (mag <= dz) {
+        w[0] = w[1] = w[2] = 0.0f;
+    } else if (mag < 2.0f * dz) {
+        float u = (mag - dz) / dz;
+        float scale = u * u * (3.0f - 2.0f * u);
+        w[0] *= scale, w[1] *= scale, w[2] *= scale;
     }
 }
 
@@ -456,6 +480,7 @@ static void feed_phone(SDL_SensorType type, const float d[3], int turns, uint64_
         if (!env_enabled(ENV("LARECOMP_NO_GYRO_BIAS"))) {
             bias_update(&m_phone_bias, d, m_phone_raw_accel, m_phone_have_accel, host_ts, dt, true);
             for (int i = 0; i < 3; i++) raw_corr[i] -= m_phone_bias.bias[i];
+            apply_zero_drift(raw_corr, true, m_phone_bias.ready);
         }
         float g[3];
         to_screen_turns(raw_corr, turns, g);
@@ -502,6 +527,7 @@ static void feed_pad_locked(MotionPad *p, SDL_SensorType type, const float pd[3]
         if (!env_enabled(ENV("LARECOMP_NO_GYRO_BIAS"))) {
             bias_update(&p->bias, pd, p->accel, p->have_accel, host_ts, dt, false);
             for (int i = 0; i < 3; i++) g[i] -= p->bias.bias[i];
+            apply_zero_drift(g, false, p->bias.ready);
         }
         const float w[3] = {g[0], -g[2], g[1]};
         add_sample(w, p->accel, p->have_accel, dt);
@@ -753,7 +779,8 @@ void motion_event(const SDL_Event *e) {
             if (last_turns >= 0 && turns != last_turns) quiet_until = now + 400000000ull;
             last_turns = turns;
             // z is invariant under to_screen_turns(), so raw data[2] measures turn rate about the screen normal.
-            if (type == SDL_SENSOR_GYRO && fabsf(e->sensor.data[2]) > 2.0f) quiet_until = now + 250000000ull;
+            // Guard only high-speed 180-deg flip turns (> ~258 deg/s) so fast horizontal aiming flicks pass through.
+            if (type == SDL_SENSOR_GYRO && fabsf(e->sensor.data[2]) > 4.5f) quiet_until = now + 150000000ull;
             if (now < quiet_until) return;
         }
         uint64_t host_ts = e->sensor.timestamp ? e->sensor.timestamp : now;
@@ -910,7 +937,16 @@ HLE_FUNC("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", hid_sixa
 }
 
 HLE_FUNC("_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE",
-         hid_sixaxis_drift) { (void)c; }
+         hid_sixaxis_drift) {
+    if ((uintptr_t)c->x[1] >= 0x10000ull) {
+        int32_t m = *(const int32_t *)(uintptr_t)c->x[1];
+        if (m >= 0 && m <= 2) {
+            pthread_mutex_lock(&m_lock);
+            m_zero_drift_mode = m;
+            pthread_mutex_unlock(&m_lock);
+        }
+    }
+}
 
 // int GetSixAxisSensorStates(SixAxisSensorState *out, int count, const SixAxisSensorHandle &): the newest first
 HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE", hid_sixaxis_states) {
@@ -959,6 +995,7 @@ RT_ON_RESET(motion_reset) {
     m_live_ns = 0, m_rest_ns = 0, m_phone_gyro_ts = 0;
     m_phone_have_accel = false;
     m_last_flat = -1, m_last_phone = -1;
+    m_zero_drift_mode = 1;
     m_active_pad_id = 0, m_active_pad_gyro_ns = 0, m_active_pad_turn_ns = 0;
     memset(m_angle, 0, sizeof m_angle);
     bias_reset_transient(&m_phone_bias);

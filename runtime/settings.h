@@ -51,6 +51,7 @@ typedef struct {
     int pad_layout;       // controller face layout: -1 Auto (Nintendo Standard on AYN Thor), 1 Nintendo Standard, 0 Positional (Xbox/PS/Switch)
     bool lsfg; int lsfg_mult, lsfg_flow;  // frame generation (vulkan/lsfg): on, frames per game frame 2..4, motion resolution % (0: the game's)
     bool motion_flat;     // the phone's sensors as the Switch's screen in handheld mode, not a flat controller (hle/motion.c)
+    float gyro_sens;      // gyro aiming sensitivity multiplier (0.50..2.00, default 1.00 = Switch 1:1)
 #ifdef __ANDROID__
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
     int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line)
@@ -136,6 +137,10 @@ typedef struct {
     char coop_room[24];
     char coop_addr[128];
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
+    float cam_stick_sens;    // Right-stick camera horizontal speed multiplier (1.0 default, 0.5-4.0)
+    float cam_stick_sens_y;  // Right-stick camera vertical speed multiplier (1.0 default, 0.5-4.0)
+    float cam_stick_aim;     // Right-stick camera aiming multiplier (1.0 default, 0.25-3.0)
+    int cam_stick_curve;     // 0: Stock (squared), 1: Responsive, 2: Linear
 } Settings;
 
 extern Settings g_settings;

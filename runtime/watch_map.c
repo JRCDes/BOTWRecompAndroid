@@ -21,6 +21,13 @@ extern int g_start_screen;
 extern const char *vk_gpu_desc(void);
 extern double vk_frame_gpu_ms(void);
 extern uint64_t renderer_present_count(void);
+extern bool framepace_in_menu(void);
+extern bool menu_input_captured(void);
+extern uint64_t input_buttons_now(void);
+extern int gdt_rune(uint32_t *owned);
+extern bool touch_companion_select_rune(int rune, bool activate_after);
+extern void touch_companion_activate_rune(void);
+extern bool touch_companion_quick_wheel(int dir_kind, int steps);
 
 static uint64_t epoch = 1, sequence;
 static int memory_fd = -1;
@@ -341,6 +348,141 @@ static void read_equipped_safe(char out[4][64]) {
     }
 }
 
+static int read_towers_safe(void) {
+    static pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t cached_epoch;
+    static uint64_t last_try_ms;
+    static uint64_t cached_addrs[15];
+    static bool cached_100;
+    static bool have_cache;
+
+    uint32_t want_hash[15];
+    for (int i = 0; i < 15; i++) {
+        char name[20];
+        snprintf(name, sizeof name, "MapTower_%02d", i + 1);
+        want_hash[i] = name_hash(name);
+    }
+
+    uint64_t cur_epoch = __atomic_load_n(&epoch, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&t_lock);
+    if (have_cache && cached_epoch == cur_epoch) {
+        int mask = 0;
+        bool ok = true;
+        for (int i = 0; i < 15; i++) {
+            uint64_t addr = cached_addrs[i];
+            if (!addr) { ok = false; break; }
+            if (cached_100) {
+                uint64_t backing = 0;
+                uint32_t h = 0;
+                uint8_t b = 0;
+                if (!read_ptr(addr + 8, &backing) || !read_guest(backing + 0x0c, &h, 4) ||
+                    h != want_hash[i] || !read_guest(addr + 16, &b, 1)) {
+                    ok = false;
+                    break;
+                }
+                if (b & 1u) mask |= (1 << i);
+            } else {
+                uint8_t hdr[16];
+                uint32_t h = 0;
+                if (!read_guest(addr, hdr, sizeof hdr)) { ok = false; break; }
+                memcpy(&h, hdr + 0x0c, 4);
+                if (h != want_hash[i]) { ok = false; break; }
+                if (hdr[0x0b] != 0) mask |= (1 << i);
+            }
+        }
+        if (ok) {
+            pthread_mutex_unlock(&t_lock);
+            return mask;
+        }
+        have_cache = false;
+    }
+
+    uint64_t now_ms = plat_now_ns() / 1000000ull;
+    if (cached_epoch == cur_epoch && last_try_ms && now_ms >= last_try_ms && now_ms - last_try_ms < 1500ull) {
+        pthread_mutex_unlock(&t_lock);
+        return -1;
+    }
+    cached_epoch = cur_epoch;
+    last_try_ms = now_ms;
+    memset(cached_addrs, 0, sizeof cached_addrs);
+
+    if (supported_100()) {
+        uint64_t live = 0;
+        if (live_flags_100(&live)) {
+            int mask = 0, found = 0;
+            for (int i = 0; i < 15; i++) {
+                uint64_t proxy = 0;
+                uint8_t b = 0;
+                if (!scalar_flag_100(live, 8, want_hash[i], 0x0c, &proxy) || !read_guest(proxy + 16, &b, 1)) break;
+                cached_addrs[i] = proxy;
+                if (b & 1u) mask |= (1 << i);
+                found++;
+            }
+            if (found == 15) {
+                cached_100 = true;
+                have_cache = true;
+                pthread_mutex_unlock(&t_lock);
+                return mask;
+            }
+        }
+        pthread_mutex_unlock(&t_lock);
+        return -1;
+    }
+
+    uint64_t ref = g_game_version == 160 ? 0x2cd1700ull : g_game_version == 182 ? 0x1cd9908ull :
+                   g_game_version == 190 ? 0x1e3b188ull : 0;
+    uint64_t inst = 0;
+    if (!ref || !read_ptr(MAIN_BASE + ref, &inst)) {
+        pthread_mutex_unlock(&t_lock);
+        return -1;
+    }
+
+    int offs[51], noffs = 0;
+    offs[noffs++] = 0xc00;  // 1.9.0 live TriggerParam
+    for (int o = 0xb00; o < 0xd80; o += 8) if (o != 0xc00) offs[noffs++] = o;
+
+    for (int k = 0; k < noffs; k++) {
+        uint64_t tp = 0, ptr_base = 0;
+        int32_t n = 0;
+        if (!read_ptr(inst + (uint64_t)offs[k], &tp) ||
+            !read_guest(tp + 0x08, &n, 4) || !read_ptr(tp + 0x10, &ptr_base) ||
+            n <= 0 || n > 400000) continue;
+
+        uint64_t pt_buf[256];
+        int mask = 0, found = 0;
+        uint64_t addrs[15] = {0};
+        for (int base = 0; base < n && found < 15; base += 256) {
+            int chunk = n - base < 256 ? n - base : 256;
+            if (!read_guest(ptr_base + (uint64_t)base * 8ull, pt_buf, (size_t)chunk * 8ull)) break;
+            for (int j = 0; j < chunk; j++) {
+                uint64_t f = pt_buf[j];
+                uint8_t hdr[16];
+                if (f < GUEST_LO || f >= GUEST_HI || !read_guest(f, hdr, sizeof hdr)) continue;
+                uint32_t h = 0;
+                memcpy(&h, hdr + 0x0c, 4);
+                for (int i = 0; i < 15; i++) {
+                    if (!addrs[i] && h == want_hash[i]) {
+                        addrs[i] = f;
+                        if (hdr[0x0b] != 0) mask |= (1 << i);
+                        found++;
+                        break;
+                    }
+                }
+            }
+        }
+        if (found == 15) {
+            memcpy(cached_addrs, addrs, sizeof addrs);
+            cached_100 = false;
+            have_cache = true;
+            pthread_mutex_unlock(&t_lock);
+            return mask;
+        }
+        if (found > 0) break;  // found the TriggerParam but incomplete
+    }
+    pthread_mutex_unlock(&t_lock);
+    return -1;
+}
+
 JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_WatchMapServer_nativeMapState(JNIEnv *env, jclass cls) {
     (void)cls;
     const char *unavailable = "{\"version\":1,\"status\":\"unavailable\",\"player\":null,\"markers\":[],\"markersAvailable\":false}";
@@ -416,22 +558,35 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
     if (in_game) have_world = read_player_and_map(&is_190, pos, heading, map, &info, &actor);
 
     int rune = in_game ? read_selected_rune_safe(NULL) : -1;
+    int towers = (in_game && have_world) ? read_towers_safe() : -1;
     char eq[4][64] = {{0}};
-    if (in_game) read_equipped_safe(eq);
+    char eq_disp[4][160] = {{0}};
+    char eq_esc[4][256] = {{0}};
+    if (in_game) {
+        read_equipped_safe(eq);
+        for (int i = 0; i < 4; i++) {
+            if (eq[i][0]) {
+                thor_lookup_item_name(eq[i], eq_disp[i], sizeof eq_disp[i]);
+                json_escape(eq_disp[i], eq_esc[i], sizeof eq_esc[i]);
+            }
+        }
+    }
 
-    char out[2048];
+    char out[2816];
     snprintf(out, sizeof out,
         "{\"inGame\":%s,\"gameVersion\":%d,\"fps\":%.1f,\"gpuMs\":%.2f,\"gpu\":\"%s\","
         "\"fpsMode\":%d,\"fpsNow\":%d,\"showFps\":%s,\"shadows\":%s,\"thermalCap\":%s,\"dualScreen\":%d,"
+        "\"camSens\":%.2f,\"camCurve\":%d,"
         "\"battTempC\":%.1f,\"battPct\":%.0f,\"watts\":%.2f,\"thermal\":%d,\"headroom\":%.2f,"
-        "\"worldReady\":%s,\"map\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"heading\":%s,"
+        "\"worldReady\":%s,\"map\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"heading\":%s,\"towers\":%d,"
         "\"rune\":%d,\"sword\":\"%s\",\"bow\":\"%s\",\"shield\":\"%s\",\"arrows\":\"%s\"}",
         in_game ? "true" : "false", g_game_version, cached_fps, vk_frame_gpu_ms(), gpu_esc,
         g_settings.fps_mode, fps_mode_now(), g_settings.show_fps ? "true" : "false",
         g_settings.shadows ? "true" : "false", g_settings.thermal_cap ? "true" : "false", g_settings.dual_screen,
+        g_settings.cam_stick_sens, g_settings.cam_stick_curve,
         ds.batt_temp_c, ds.batt_pct, ds.watts, ds.thermal, ds.headroom,
-        have_world ? "true" : "false", map, pos[0], pos[1], pos[2], heading,
-        rune, eq[0], eq[1], eq[2], eq[3]);
+        have_world ? "true" : "false", map, pos[0], pos[1], pos[2], heading, towers,
+        rune, eq_esc[0], eq_esc[1], eq_esc[2], eq_esc[3]);
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -459,6 +614,20 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeQuickAc
     case 5:
         menu_request_toggle();
         break;
+    case 6:
+        if (value >= 50 && value <= 400) {
+            float s = (float)value / 100.0f;
+            g_settings.cam_stick_sens = s;
+            g_settings.cam_stick_sens_y = s;
+            settings_save();
+        }
+        break;
+    case 7:
+        if (value >= 0 && value <= 2) {
+            g_settings.cam_stick_curve = value;
+            settings_save();
+        }
+        break;
     default:
         break;
     }
@@ -485,6 +654,20 @@ JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMa
     return argb_to_jint_array(env, w, h, argb);
 }
 
+JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMapTowerRegions(
+        JNIEnv *env, jclass cls, jint dim) {
+    (void)cls;
+    int d = (int)dim;
+    if (d <= 0 || d > 512) return NULL;
+    int *grid = NULL;
+    if (!thor_decode_tower_regions(d, &grid) || !grid) return NULL;
+    size_t n = (size_t)d * (size_t)d;
+    jintArray arr = (*env)->NewIntArray(env, (jsize)n);
+    if (arr) (*env)->SetIntArrayRegion(env, arr, 0, (jsize)n, (const jint *)grid);
+    free(grid);
+    return arr;
+}
+
 JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeItemIcon(
         JNIEnv *env, jclass cls, jstring actor_j) {
     (void)cls;
@@ -499,26 +682,67 @@ JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeIt
     return argb_to_jint_array(env, w, h, argb);
 }
 
+static bool pmdm_bounds(uint64_t *head_out, uint64_t *lo_out, uint64_t *hi_out, uint64_t *first_node_out) {
+    uint64_t ref = g_game_version == 160 ? 0x2ca6d50ull : g_game_version == 182 ? 0x1cb6cf8ull : g_game_version == 190 ? 0x1e18570ull : 0;
+    if (!ref) return false;
+    uint64_t inst = 0;
+    if (!read_ptr(MAIN_BASE + ref, &inst)) return false;
+    uint64_t head = inst + 0x68, lo = inst + 0x98, hi = lo + 420ull * 0x298ull;
+    int32_t node_off = 0;
+    uint64_t node = 0;
+    if (hi > GUEST_HI || !read_guest(head + 0x14, &node_off, 4) || node_off != 8 || !read_ptr(head + 8, &node))
+        return false;
+    *head_out = head;
+    *lo_out = lo;
+    *hi_out = hi;
+    *first_node_out = node;
+    return true;
+}
+
+typedef struct {
+    int slot, type, use, value;
+    bool equipped, valid;
+    char actor[64];
+} PouchEntry;
+
+static bool step_pouch_node(uint64_t lo, uint64_t hi, uint64_t *node, PouchEntry *out) {
+    uint64_t item = *node - 8;
+    if (item < lo || item >= hi || (item - lo) % 0x298ull) return false;
+    uint8_t raw[0x80];
+    if (!read_guest(item, raw, sizeof raw)) return false;
+
+    int32_t type = -1, item_use = -1, val = 0;
+    memcpy(&type, raw + 0x18, 4);
+    memcpy(&item_use, raw + 0x1c, 4);
+    memcpy(&val, raw + 0x20, 4);
+    uint8_t equipped = raw[0x24];
+    uint8_t in_inv = raw[0x25];
+
+    memset(out, 0, sizeof *out);
+    out->slot = (int)((item - lo) / 0x298ull);
+    out->type = type;
+    out->use = item_use;
+    out->value = val;
+    out->equipped = equipped != 0;
+    memcpy(out->actor, raw + 0x3c, 63);
+    out->actor[63] = 0;
+    out->valid = (in_inv != 0 && type >= 0 && type <= 9 && safe_ascii_id(out->actor, 63));
+    return read_ptr(*node + 8, node);
+}
+
 JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeInventoryState(JNIEnv *env, jclass cls) {
     (void)cls;
     bool in_game = !g_start_screen && !g_rt_unwind;
     uint32_t runes_owned = 0xFFu;
-    int rune = in_game ? read_selected_rune_safe(&runes_owned) : -1;
-    uint64_t ref = g_game_version == 160 ? 0x2ca6d50ull : g_game_version == 182 ? 0x1cb6cf8ull : g_game_version == 190 ? 0x1e18570ull : 0;
+    int rune = !in_game ? -1 : (g_game_version == 190 ? read_selected_rune_safe(&runes_owned) : gdt_rune(&runes_owned));
 
     const char *empty_hdr = "{\"inGame\":%s,\"gameVersion\":%d,\"rune\":%d,\"runesOwned\":%u,\"ready\":false,\"items\":[]}";
     char empty[192];
     snprintf(empty, sizeof empty, empty_hdr, in_game ? "true" : "false", g_game_version, rune, (unsigned)runes_owned);
-    if (!in_game || !ref) return (*env)->NewStringUTF(env, empty);
+    if (!in_game) return (*env)->NewStringUTF(env, empty);
 
-    uint64_t inst = 0;
     uint64_t head = 0, lo = 0, hi = 0, node = 0;
-    int32_t node_off = 0;
-    if (!read_ptr(MAIN_BASE + ref, &inst)) return (*env)->NewStringUTF(env, empty);
-    head = inst + 0x68;
-    lo = inst + 0x98;
-    hi = lo + 420ull * 0x298ull;
-    if (hi > GUEST_HI || !read_guest(head + 0x14, &node_off, 4) || node_off != 8 || !read_ptr(head + 8, &node))
+    if (!pmdm_bounds(&head, &lo, &hi, &node))
         return (*env)->NewStringUTF(env, empty);
 
     char *items_buf = (char *)malloc(64000);
@@ -534,35 +758,21 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeInve
     bool complete = true;
     for (int n = 0; node != head; n++) {
         if (n > 420) { complete = false; break; }
-        uint64_t item = node - 8;
-        if (item < lo || item >= hi || (item - lo) % 0x298ull) { complete = false; break; }
-        uint8_t raw[0x80];
-        if (!read_guest(item, raw, sizeof raw)) { complete = false; break; }
-
-        int32_t type = -1, item_use = -1, val = 0;
-        memcpy(&type, raw + 0x18, 4);
-        memcpy(&item_use, raw + 0x1c, 4);
-        memcpy(&val, raw + 0x20, 4);
-        uint8_t equipped = raw[0x24];
-        uint8_t in_inv = raw[0x25];
-        char actor[64] = {0};
-        memcpy(actor, raw + 0x3c, 63);
-        actor[63] = 0;
-
-        if (in_inv && type >= 0 && type <= 9 && safe_ascii_id(actor, 63)) {
+        PouchEntry e;
+        if (!step_pouch_node(lo, hi, &node, &e)) { complete = false; break; }
+        if (e.valid) {
             char disp[160], a_esc[128], n_esc[320];
-            thor_lookup_item_name(actor, disp, sizeof disp);
-            json_escape(actor, a_esc, sizeof a_esc);
+            thor_lookup_item_name(e.actor, disp, sizeof disp);
+            json_escape(e.actor, a_esc, sizeof a_esc);
             json_escape(disp, n_esc, sizeof n_esc);
             int w = snprintf(items_buf + items_used, 64000 - (size_t)items_used,
-                             "%s{\"t\":%d,\"u\":%d,\"v\":%d,\"eq\":%s,\"a\":\"%s\",\"n\":\"%s\"}",
-                             count ? "," : "", type, item_use, val, equipped ? "true" : "false", a_esc, n_esc);
+                             "%s{\"s\":%d,\"t\":%d,\"u\":%d,\"v\":%d,\"eq\":%s,\"a\":\"%s\",\"n\":\"%s\"}",
+                             count ? "," : "", e.slot, e.type, e.use, e.value, e.equipped ? "true" : "false", a_esc, n_esc);
             if (w > 0 && (size_t)(items_used + w) < 64000) {
                 items_used += w;
                 count++;
             }
         }
-        if (!read_ptr(node + 8, &node)) { complete = false; break; }
     }
 
     snprintf(out, 65536,
@@ -572,5 +782,68 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeInve
     free(items_buf);
     free(out);
     return ret;
+}
+
+// Returns: 0 = already active/equipped, 1 = queued/triggered, 2 = paused/in menu, 3 = release ZR, 4 = unavailable, 5 = use Pause (+)
+JNIEXPORT jint JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeUseItem(
+        JNIEnv *env, jclass cls, jint action, jint param) {
+    (void)env; (void)cls;
+    if (g_start_screen || g_rt_unwind || !g_guest_lo) return 4;
+    if (menu_input_captured() || framepace_in_menu()) return 2;
+
+    if (action == 1 || action == 2) {
+        if (param < 0 || param >= 8) return 4;
+        uint32_t owned = 0;
+        int cur = (g_game_version == 190) ? read_selected_rune_safe(&owned) : gdt_rune(&owned);
+        if (cur < 0 || !(owned >> (unsigned)param & 1u)) return 4;
+        if (action == 1 && cur == param) return 0;
+        return touch_companion_select_rune((int)param, action == 2) ? 1 : 4;
+    }
+
+    if (action == 3) {
+        uint32_t owned = 0;
+        int cur = (g_game_version == 190) ? read_selected_rune_safe(&owned) : gdt_rune(&owned);
+        if (cur < 0 || owned == 0) return 4;
+        touch_companion_activate_rune();
+        return 1;
+    }
+
+    if (action == 4) {
+        if (param < 0 || param >= 420) return 4;
+        if (input_buttons_now() & (1ull << 9)) return 3;  // BTN_ZR held (aiming bow)
+        uint64_t head = 0, lo = 0, hi = 0, node = 0;
+        if (!pmdm_bounds(&head, &lo, &hi, &node)) return 4;
+
+        int cat_count[10] = {0};
+        int eq_idx[10];
+        for (int i = 0; i < 10; i++) eq_idx[i] = -1;
+        int target_type = -1, target_cat_idx = -1;
+        bool target_eq = false;
+        bool complete = true;
+
+        for (int n = 0; node != head; n++) {
+            if (n > 420) { complete = false; break; }
+            PouchEntry e;
+            if (!step_pouch_node(lo, hi, &node, &e)) { complete = false; break; }
+            if (e.valid) {
+                int idx = cat_count[e.type]++;
+                if (e.equipped && eq_idx[e.type] < 0) eq_idx[e.type] = idx;
+                if (e.slot == (int)param) {
+                    target_type = e.type;
+                    target_cat_idx = idx;
+                    target_eq = e.equipped;
+                }
+            }
+        }
+
+        if (!complete || target_type < 0) return 4;
+        if (target_type != 0 && target_type != 3) return 5;
+        if (target_eq) return 0;
+        int start_idx = eq_idx[target_type] >= 0 ? eq_idx[target_type] : 0;
+        int steps = target_cat_idx - start_idx;
+        return touch_companion_quick_wheel(target_type == 0 ? 0 : 1, steps) ? 1 : 4;
+    }
+
+    return 4;
 }
 #endif

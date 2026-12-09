@@ -154,15 +154,51 @@ void touch_cam_frame(float ratio) {
 
 // ---- the hooks (tools/patches.py _cam_*; runtime/native.c)
 
-// The cameras' stick input (two floats at out): 1 when the finger gives it, 0: the stick's
+#ifndef TOUCH_CAM_TEST
+extern void input_stick_right(float *rx, float *ry);
+
+static bool custom_cam_active(void) {
+    return fabsf(g_settings.cam_stick_sens - 1.0f) > 0.01f ||
+           fabsf(g_settings.cam_stick_sens_y - 1.0f) > 0.01f ||
+           fabsf(g_settings.cam_stick_aim - 1.0f) > 0.01f ||
+           g_settings.cam_stick_curve != 0;
+}
+
+static float apply_stick_curve(float v, int curve) {
+    float a = fabsf(v);
+    if (a <= 1e-5f) return 0.0f;
+    if (curve == 2) return v;
+    float p = curve == 1 ? 1.4f : 2.0f;
+    return copysignf(powf(a, p), v);
+}
+#endif
+
+// The cameras' stick input (two floats at out): 1 when the finger or custom stick scaling gives it, 0: the game's stock stick
 int rt_cam_stick(uint64_t out) {
     read_ns = plat_now_ns();
     atomic_fetch_add(&reads, 1);
-    if (!mine) return 0;
-    float *v = (float *)(uintptr_t)out;
-    int rev = reversed;
-    v[0] = rev & 1 ? -in_x : in_x, v[1] = rev & 2 ? -in_y : in_y;
-    return 1;
+    if (mine) {
+        float *v = (float *)(uintptr_t)out;
+        int rev = reversed;
+        v[0] = rev & 1 ? -in_x : in_x, v[1] = rev & 2 ? -in_y : in_y;
+        return 1;
+    }
+#ifndef TOUCH_CAM_TEST
+    if (custom_cam_active()) {
+        float rx = 0.0f, ry = 0.0f;
+        input_stick_right(&rx, &ry);
+        if (rx == 0.0f && ry == 0.0f) return 0;
+        float aim = touch_cam_aiming() ? g_settings.cam_stick_aim : 1.0f;
+        float sx = apply_stick_curve(rx, g_settings.cam_stick_curve) * g_settings.cam_stick_sens * aim;
+        float sy = apply_stick_curve(ry, g_settings.cam_stick_curve) * g_settings.cam_stick_sens_y * aim;
+        float *v = (float *)(uintptr_t)out;
+        int rev = reversed;
+        v[0] = rev & 1 ? -sx : sx;
+        v[1] = rev & 2 ? -sy : sy;
+        return 1;
+    }
+#endif
+    return 0;
 }
 
 // The game's Camera X-axis (0) / Y-axis (1) option is Inverted, read every frame
@@ -176,11 +212,21 @@ void rt_cam_speed(float s) {
     if (s > 0.1f && s < 10) speed = s;  // (not NaN)
 }
 
-// The chase-like cameras' pitch input, to be squared (0) or, the finger's, scaled (1)
+// The chase-like cameras' pitch input, to be squared (0) or scaled (1)
 int rt_cam_pitch(float *y) {
-    if (!mine) return 0;
-    *y *= CAM_PITCH_LINEAR;
-    return 1;
+    if (mine) {
+        *y *= CAM_PITCH_LINEAR;
+        return 1;
+    }
+#ifndef TOUCH_CAM_TEST
+    if (custom_cam_active()) {
+        float v = *y, av = fabsf(v);
+        if (g_settings.cam_stick_curve == 0)
+            *y = av <= 1.0f ? v * av : copysignf(1.0f + 1.5f * (av - 1.0f), v);
+        return 1;
+    }
+#endif
+    return 0;
 }
 
 // The aiming cameras' scale for the pitch (float bits): their latStickScale or, for the finger, their lngStickScale

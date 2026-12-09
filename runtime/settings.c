@@ -39,8 +39,13 @@ Settings g_settings = {
     .reverb = true,
     .movie_audio = true,
     .motion = true,
+    .gyro_sens = 1.0f,
     .pad_gyro_axes_rev = PAD_GYRO_AXES_REV,
     .pad_layout = -1,
+    .cam_stick_sens = 1.0f,
+    .cam_stick_sens_y = 1.0f,
+    .cam_stick_aim = 1.0f,
+    .cam_stick_curve = 0,
     .shadows = true,
     .coop_port = 47000,
 #ifdef __ANDROID__
@@ -285,6 +290,7 @@ static void android_apply_device_defaults(void) {
         g_settings.upscaler = UPSCALE_SGSR1;
         g_settings.dual_screen = -1;
         g_settings.pad_layout = -1;
+        g_settings.motion_flat = true;  // clamshell bottom deck sits nearly flat, matching Pro Controller posture
         LOG("[settings] device profile: AYN Thor (%s %s)\n", mfg, model);
     } else if (strcasestr_ascii(mfg, "samsung") && strcasestr_ascii(model, "SM-S918")) {
         // Galaxy S23 Ultra: 120 Hz QHD+ AMOLED, Adreno 740, passive cooling.
@@ -321,6 +327,7 @@ void settings_reset_defaults(void) {
     g_settings.motion = d->motion;
     g_settings.motion_source = d->motion_source;
     g_settings.motion_flat = d->motion_flat;
+    g_settings.gyro_sens = d->gyro_sens;
     g_settings.pad_gyro_axes = d->pad_gyro_axes;
     g_settings.pad_gyro_axes_rev = d->pad_gyro_axes_rev;
     g_settings.lsfg = d->lsfg;
@@ -385,6 +392,10 @@ void settings_load(void) {
         else if (!strcmp(key, "motion")) g_settings.motion = atoi(val) != 0;
         else if (!strcmp(key, "motion_source")) g_settings.motion_source = atoi(val) >= 0 && atoi(val) <= 2 ? atoi(val) : 0;
         else if (!strcmp(key, "motion_flat")) g_settings.motion_flat = atoi(val) != 0;
+        else if (!strcmp(key, "gyro_sens")) {
+            float v = strtof(val, NULL);
+            if (isfinite(v)) g_settings.gyro_sens = v < 0.5f ? 0.5f : v > 2.0f ? 2.0f : v;
+        }
         else if (!strcmp(key, "pad_gyro_axes")) g_settings.pad_gyro_axes = atoi(val) >= 0 && atoi(val) <= 3 ? atoi(val) : 0;
         else if (!strcmp(key, "pad_gyro_axes_rev")) g_settings.pad_gyro_axes_rev = atoi(val), pad_gyro_axes_rev_key = true;
         else if (!strcmp(key, "pad_layout")) {
@@ -507,6 +518,13 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_room")) snprintf(g_settings.coop_room, sizeof g_settings.coop_room, "%s", val);
         else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
         else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
+        else if (!strcmp(key, "cam_stick_sens")) g_settings.cam_stick_sens = fminf(fmaxf((float)atof(val), 0.5f), 4.0f);
+        else if (!strcmp(key, "cam_stick_sens_y")) g_settings.cam_stick_sens_y = fminf(fmaxf((float)atof(val), 0.5f), 4.0f);
+        else if (!strcmp(key, "cam_stick_aim")) g_settings.cam_stick_aim = fminf(fmaxf((float)atof(val), 0.25f), 3.0f);
+        else if (!strcmp(key, "cam_stick_curve")) {
+            int c = atoi(val);
+            g_settings.cam_stick_curve = c >= 0 && c <= 2 ? c : 0;
+        }
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
@@ -535,8 +553,8 @@ static void settings_save_locked(void) {
     fprintf(f, "reverb = %d\n", g_settings.reverb);
     fprintf(f, "movie_audio = %d\n", g_settings.movie_audio);
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);
-    fprintf(f, "motion = %d\nmotion_source = %d\nmotion_flat = %d\n", g_settings.motion, g_settings.motion_source,
-            g_settings.motion_flat);
+    fprintf(f, "motion = %d\nmotion_source = %d\nmotion_flat = %d\ngyro_sens = %.2f\n", g_settings.motion,
+            g_settings.motion_source, g_settings.motion_flat, g_settings.gyro_sens);
     fprintf(f, "pad_gyro_axes = %d\n", g_settings.pad_gyro_axes);
     fprintf(f, "pad_layout = %s\n", g_settings.pad_layout < 0 ? "auto" : g_settings.pad_layout ? "1" : "0");
     if (g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV || g_settings.pad_gyro_axes == 0)
@@ -617,6 +635,8 @@ static void settings_save_locked(void) {
             g_settings.coop_addr);
     fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
+    fprintf(f, "cam_stick_sens = %.2f\ncam_stick_sens_y = %.2f\ncam_stick_aim = %.2f\ncam_stick_curve = %d\n",
+            g_settings.cam_stick_sens, g_settings.cam_stick_sens_y, g_settings.cam_stick_aim, g_settings.cam_stick_curve);
     bind_settings_save(f);
     fclose(f);
 }

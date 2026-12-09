@@ -109,6 +109,8 @@ void plat_adpf_stats(PlatAdpfStats *out);
 // A new thread back on every core: threads inherit the creating thread's affinity, and the presenting thread is
 // pinned to the fastest cores (platform/android.c)
 void plat_thread_unpin(void);
+// Keeps BOTW guest CPU threads off power-saving little cores on 3-cluster / >=4-fast-core SoCs (platform/android.c)
+void plat_guest_thread_pin(void);
 #endif
 #endif
 
