@@ -321,8 +321,8 @@ static int read_selected_rune_safe(uint32_t *owned_out) {
     return (val >= 0 && val <= 7) ? val : -1;
 }
 
-static void read_equipped_safe(char out[4][64]) {
-    for (int i = 0; i < 4; i++) out[i][0] = 0;
+static void read_equipped_safe(char out[4][64], int values[4]) {
+    for (int i = 0; i < 4; i++) out[i][0] = 0, values[i] = -1;
     uint64_t ref = g_game_version == 160 ? 0x2ca6d50ull : g_game_version == 182 ? 0x1cb6cf8ull : g_game_version == 190 ? 0x1e18570ull : 0;
     if (!ref) return;
     uint64_t inst = 0;
@@ -341,8 +341,11 @@ static void read_equipped_safe(char out[4][64]) {
         int slot = type == 0 ? 0 : type == 1 ? 1 : type == 3 ? 2 : type == 2 ? 3 : -1;
         if (equipped && slot >= 0) {
             char name[64] = {0};
-            if (read_guest(item + 0x3c, name, 63) && safe_ascii_id(name, 63))
+            int32_t val = -1;
+            if (read_guest(item + 0x3c, name, 63) && safe_ascii_id(name, 63)) {
                 snprintf(out[slot], 64, "%s", name);
+                if (read_guest(item + 0x20, &val, 4)) values[slot] = val;
+            }
         }
         if (!read_ptr(node + 8, &node)) break;
     }
@@ -485,6 +488,46 @@ static int read_towers_safe(void) {
     return -1;
 }
 
+// The map screen's own record of revealed tower regions: a 15-bit mask (bit i = MapTower_(i+1)) kept in the
+// world-map object, which is what the game itself uses to pick the fogged or revealed map art.
+// Exact-build addresses; anything that does not look right returns -1.
+static int read_reveal_mask_safe(void) {
+    uint64_t root = 0, vt_off = 0;
+    if (g_game_version == 190) root = 0x1e17ef8ull, vt_off = 0x1cdd6c8ull;
+    else if (g_game_version == 160) root = 0x2ca63b0ull, vt_off = 0x2b86848ull;
+    else return -1;
+    uint64_t obj = 0, vt = 0;
+    uint32_t mask = 0, again = 0;
+    if (!read_ptr(MAIN_BASE + root, &obj) || (obj & 7u) || !read_guest(obj, &vt, 8) || vt != MAIN_BASE + vt_off ||
+        !read_guest(obj + 0x120, &mask, 4) || (mask & ~0x7FFFu) || !read_guest(obj + 0x120, &again, 4) || again != mask)
+        return -1;
+    return (int)mask;
+}
+
+// Friendly place for the companion header: shrine names for CDungeon/DungeonNNN, "Hyrule" in the field.
+static void place_label(const char *map, char *out, size_t cap) {
+    out[0] = 0;
+    if (!map || !map[0]) return;
+    const char *slash = strchr(map, '/');
+    const char *leaf = slash ? slash + 1 : map;
+    if (!strcmp(map, "MainField")) {
+        snprintf(out, cap, "Hyrule");
+    } else if (!strncmp(map, "AocField", 8)) {
+        snprintf(out, cap, "Trial of the Sword");
+    } else if (leaf[0] && thor_lookup_place_name(leaf, out, cap)) {
+        // shrine or named location
+    } else if (!strncmp(leaf, "Dungeon", 7) || !strncmp(map, "CDungeon", 8)) {
+        snprintf(out, cap, "Shrine");
+    } else if (!strncmp(leaf, "RemainsElectric", 15) || !strncmp(leaf, "RemainsFire", 11) ||
+               !strncmp(leaf, "RemainsWater", 12) || !strncmp(leaf, "RemainsWind", 11)) {
+        snprintf(out, cap, "Divine Beast");
+    } else if (!strncmp(map, "FinalTrial", 10) || !strncmp(leaf, "FinalTrial", 10)) {
+        snprintf(out, cap, "Final Trial");
+    } else {
+        snprintf(out, cap, "Interior");
+    }
+}
+
 JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_WatchMapServer_nativeMapState(JNIEnv *env, jclass cls) {
     (void)cls;
     const char *unavailable = "{\"version\":1,\"status\":\"unavailable\",\"player\":null,\"markers\":[],\"markersAvailable\":false}";
@@ -561,11 +604,15 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
 
     int rune = in_game ? read_selected_rune_safe(NULL) : -1;
     int towers = (in_game && have_world) ? read_towers_safe() : -1;
+    int reveal = (in_game && have_world) ? read_reveal_mask_safe() : -1;
+    int lit = reveal >= 0 ? reveal : towers;
+    const char *tower_src = reveal >= 0 ? "map" : towers >= 0 ? "flags" : "none";
     char eq[4][64] = {{0}};
     char eq_disp[4][160] = {{0}};
     char eq_esc[4][256] = {{0}};
+    int eq_val[4] = {-1, -1, -1, -1};
     if (in_game) {
-        read_equipped_safe(eq);
+        read_equipped_safe(eq, eq_val);
         for (int i = 0; i < 4; i++) {
             if (eq[i][0]) {
                 thor_lookup_item_name(eq[i], eq_disp[i], sizeof eq_disp[i]);
@@ -573,22 +620,37 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
             }
         }
     }
+    char place[160] = "", place_esc[256] = "";
+    if (in_game && have_world) {
+        place_label(map, place, sizeof place);
+        json_escape(place, place_esc, sizeof place_esc);
+    }
+    char names_diag[200], diag[400], diag_esc[480];
+    thor_names_status(names_diag, sizeof names_diag);
+    snprintf(diag, sizeof diag, "Towers: %s (map %d, flags %d) | Map art: %s | %s", tower_src, reveal, towers,
+             thor_map_has_reveal_variants() ? "fog variants" : "plain + overlay", names_diag);
+    json_escape(diag, diag_esc, sizeof diag_esc);
 
-    char out[2816];
+    char out[4096];
     snprintf(out, sizeof out,
         "{\"inGame\":%s,\"gameVersion\":%d,\"fps\":%.1f,\"gpuMs\":%.2f,\"gpu\":\"%s\","
         "\"fpsMode\":%d,\"fpsNow\":%d,\"showFps\":%s,\"shadows\":%s,\"thermalCap\":%s,\"dualScreen\":%d,"
         "\"camSens\":%.2f,\"camCurve\":%d,"
         "\"battTempC\":%.1f,\"battPct\":%.0f,\"watts\":%.2f,\"thermal\":%d,\"headroom\":%.2f,"
         "\"worldReady\":%s,\"map\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"heading\":%s,\"towers\":%d,"
-        "\"rune\":%d,\"sword\":\"%s\",\"bow\":\"%s\",\"shield\":\"%s\",\"arrows\":\"%s\"}",
+        "\"rune\":%d,\"sword\":\"%s\",\"bow\":\"%s\",\"shield\":\"%s\",\"arrows\":\"%s\","
+        "\"swordA\":\"%s\",\"bowA\":\"%s\",\"shieldA\":\"%s\",\"arrowsA\":\"%s\","
+        "\"swordV\":%d,\"bowV\":%d,\"shieldV\":%d,\"arrowsV\":%d,"
+        "\"lit\":%d,\"towerSrc\":\"%s\",\"place\":\"%s\",\"diag\":\"%s\"}",
         in_game ? "true" : "false", g_game_version, cached_fps, vk_frame_gpu_ms(), gpu_esc,
         g_settings.fps_mode, fps_mode_now(), g_settings.show_fps ? "true" : "false",
         g_settings.shadows ? "true" : "false", g_settings.thermal_cap ? "true" : "false", g_settings.dual_screen,
         g_settings.cam_stick_sens, g_settings.cam_stick_curve,
         ds.batt_temp_c, ds.batt_pct, ds.watts, ds.thermal, ds.headroom,
         have_world ? "true" : "false", map, pos[0], pos[1], pos[2], heading, towers,
-        rune, eq_esc[0], eq_esc[1], eq_esc[2], eq_esc[3]);
+        rune, eq_esc[0], eq_esc[1], eq_esc[2], eq_esc[3],
+        eq[0], eq[1], eq[2], eq[3], eq_val[0], eq_val[1], eq_val[2], eq_val[3],
+        lit, tower_src, place_esc, diag_esc);
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -659,6 +721,20 @@ JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMa
     uint32_t *argb = NULL;
     if (!thor_decode_map_tile((int)col, (int)row, (int)maxDim, &w, &h, &argb)) return NULL;
     return argb_to_jint_array(env, w, h, argb);
+}
+
+JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMapTileReveal(
+        JNIEnv *env, jclass cls, jint col, jint row, jint maxDim, jint reveal) {
+    (void)cls;
+    int w = 0, h = 0;
+    uint32_t *argb = NULL;
+    if (!thor_decode_map_tile_reveal((int)col, (int)row, (int)maxDim, (int)reveal, &w, &h, &argb)) return NULL;
+    return argb_to_jint_array(env, w, h, argb);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMapHasRevealArt(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return thor_map_has_reveal_variants() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jintArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMapTowerRegions(

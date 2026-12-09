@@ -13,6 +13,7 @@
 
 #include "botw_formats.h"
 #include "paths.h"
+#include "platform.h"
 #include "romfs_build.h"
 #include "rt.h"
 #include "settings.h"
@@ -583,85 +584,230 @@ bool thor_decode_tower_regions(int dim, int **out_grid) {
     return true;
 }
 
-// ------------------------------------------------------------------ MSBT actor display name table (from Bootup_*.pack)
-typedef struct {
-    char *actor;
-    char *name;
-} ThorNameEntry;
+// ------------------------------------------------------------------ Map reveal variants (the game's own fog art)
+// Besides MapTex1_<C>-<R>.sbmaptex (fully revealed), the romfs carries MapTex1_<C>-<R>_<bits>.sbmaptex
+// variants, one per subset of the tower regions that touch that tile. <bits> is the subset of the 15-bit
+// tower mask that is revealed. The union of every variant's bits is the tile's own mask.
+#include <dirent.h>
+
+#define MAPTEX_PREFIX "UI/MapTex/MainField/MapTex1_"
 
 static struct {
-    bool tried;
+    bool built;
+    bool have_variants;
+    uint16_t mask[10][10];  // col A..J, row 0..9
+} g_reveal;
+
+static void note_maptex_name(const char *name) {
+    // name: "<C>-<R>_<bits>.sbmaptex" (after the MapTex1_ prefix)
+    if (!name || name[0] < 'A' || name[0] > 'J' || name[1] != '-' || name[2] < '0' || name[2] > '9' || name[3] != '_')
+        return;
+    char *end = NULL;
+    unsigned long bits = strtoul(name + 4, &end, 10);
+    if (!end || end == name + 4 || bits > 0x7FFFul) return;
+    if (*end != '.' && *end != '-') return;
+    g_reveal.mask[name[0] - 'A'][name[2] - '0'] |= (uint16_t)bits;
+    g_reveal.have_variants = true;
+}
+
+static void build_reveal_table_locked(void) {
+    if (g_reveal.built) return;
+    if (!ensure_rom_index_locked()) return;
+    g_reveal.built = true;
+    memset(g_reveal.mask, 0, sizeof g_reveal.mask);
+    if (g_rom.is_dir) {
+        char dir[1400];
+        snprintf(dir, sizeof dir, "%s/UI/MapTex/MainField", g_rom.source_path);
+        DIR *d = opendir(dir);
+        if (!d) return;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strncmp(e->d_name, "MapTex1_", 8)) note_maptex_name(e->d_name + 8);
+        }
+        closedir(d);
+    } else {
+        size_t plen = strlen(MAPTEX_PREFIX);
+        for (int i = 0; i < g_rom.count; i++) {
+            if (!strncmp(g_rom.entries[i].path, MAPTEX_PREFIX, plen)) note_maptex_name(g_rom.entries[i].path + plen);
+        }
+    }
+    int tiles = 0;
+    for (int c = 0; c < 10; c++)
+        for (int r = 0; r < 10; r++)
+            if (g_reveal.mask[c][r]) tiles++;
+    LOG("[thor] map reveal variants: %s (%d tiles with tower masks)\n", g_reveal.have_variants ? "yes" : "no", tiles);
+}
+
+int thor_map_tile_mask(int col, int row) {
+    if (col < 0 || col > 9 || row < 0 || row > 9) return -1;
+    pthread_mutex_lock(&g_rom_lock);
+    build_reveal_table_locked();
+    int m = g_reveal.have_variants ? (int)g_reveal.mask[col][row] : -1;
+    pthread_mutex_unlock(&g_rom_lock);
+    return m;
+}
+
+bool thor_map_has_reveal_variants(void) {
+    pthread_mutex_lock(&g_rom_lock);
+    build_reveal_table_locked();
+    bool v = g_reveal.have_variants;
+    pthread_mutex_unlock(&g_rom_lock);
+    return v;
+}
+
+bool thor_decode_map_tile_reveal(int col, int row, int max_dim, int reveal, int *out_w, int *out_h, uint32_t **out_argb) {
+    if (col < 0 || col > 9 || row < 0 || row > 9 || !out_w || !out_h || !out_argb) return false;
+    int tmask = thor_map_tile_mask(col, row);
+    if (reveal < 0 || tmask <= 0) return thor_decode_map_tile(col, row, max_dim, out_w, out_h, out_argb);
+    int bits = reveal & tmask;
+    if (bits == tmask) return thor_decode_map_tile(col, row, max_dim, out_w, out_h, out_argb);
+
+    *out_w = *out_h = 0;
+    *out_argb = NULL;
+    char key[80];
+    snprintf(key, sizeof key, "mapr_%d_%d_%d_%d.bin", max_dim, col, row, bits);
+    if (cache_read_argb(key, out_w, out_h, out_argb)) return true;
+    char rel[112];
+    snprintf(rel, sizeof rel, MAPTEX_PREFIX "%c-%d_%d.sbmaptex", 'A' + col, row, bits);
+    if (!decode_romfs_bntx(rel, max_dim, out_w, out_h, out_argb)) return false;
+    cache_write_argb(key, *out_w, *out_h, *out_argb);
+    return true;
+}
+
+// ------------------------------------------------------------------ MSBT text tables (from Bootup_*.pack)
+// g_names: actor id -> display name (ActorType/*.msbt "<actor>_Name" labels)
+// g_places: label -> text (StaticMsg/Dungeon.msbt shrine names, StaticMsg/LocationMarker.msbt places)
+typedef struct {
+    char *key;
+    char *text;
+} ThorNameEntry;
+
+typedef struct {
     ThorNameEntry *entries;
     int count, cap;
-} g_names;
+} ThorTable;
+
+static struct {
+    bool loaded;
+    uint64_t last_try_ms;
+    int tries;
+    int msbt_files;
+    char pack[64];
+    char why[96];
+    ThorTable names, places;
+} g_msg;
 
 static int name_entry_cmp(const void *a, const void *b) {
-    return strcmp(((const ThorNameEntry *)a)->actor, ((const ThorNameEntry *)b)->actor);
+    return strcmp(((const ThorNameEntry *)a)->key, ((const ThorNameEntry *)b)->key);
 }
 
-static void add_name_entry(const char *actor, const char *name) {
-    if (!actor || !actor[0] || !name || !name[0]) return;
-    if (g_names.count == g_names.cap) {
-        int ncap = g_names.cap ? g_names.cap * 2 : 512;
-        ThorNameEntry *n = (ThorNameEntry *)realloc(g_names.entries, (size_t)ncap * sizeof(*n));
+static void table_add(ThorTable *t, const char *key, const char *text) {
+    if (!key || !key[0] || !text || !text[0]) return;
+    if (t->count == t->cap) {
+        int ncap = t->cap ? t->cap * 2 : 512;
+        ThorNameEntry *n = (ThorNameEntry *)realloc(t->entries, (size_t)ncap * sizeof(*n));
         if (!n) return;
-        g_names.entries = n;
-        g_names.cap = ncap;
+        t->entries = n;
+        t->cap = ncap;
     }
-    char *a = strdup(actor), *v = strdup(name);
-    if (!a || !v) { free(a); free(v); return; }
-    g_names.entries[g_names.count].actor = a;
-    g_names.entries[g_names.count].name = v;
-    g_names.count++;
+    char *k = strdup(key), *v = strdup(text);
+    if (!k || !v) { free(k); free(v); return; }
+    t->entries[t->count].key = k;
+    t->entries[t->count].text = v;
+    t->count++;
 }
 
+static void table_free(ThorTable *t) {
+    for (int i = 0; i < t->count; i++) {
+        free(t->entries[i].key);
+        free(t->entries[i].text);
+    }
+    free(t->entries);
+    memset(t, 0, sizeof *t);
+}
+
+static const char *table_find(const ThorTable *t, const char *key) {
+    if (!t->count || !key || !key[0]) return NULL;
+    ThorNameEntry k = {.key = (char *)key};
+    ThorNameEntry *e = (ThorNameEntry *)bsearch(&k, t->entries, (size_t)t->count, sizeof(k), name_entry_cmp);
+    return e ? e->text : NULL;
+}
+
+static void put_utf8(char *out, size_t *o, size_t cap, uint32_t cp) {
+    if (cp < 0x80u) {
+        if (*o + 1 < cap) out[(*o)++] = (char)cp;
+    } else if (cp < 0x800u) {
+        if (*o + 2 < cap) {
+            out[(*o)++] = (char)(0xC0u | (cp >> 6));
+            out[(*o)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp < 0x10000u) {
+        if (*o + 3 < cap) {
+            out[(*o)++] = (char)(0xE0u | (cp >> 12));
+            out[(*o)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*o)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (*o + 4 < cap) {
+        out[(*o)++] = (char)(0xF0u | (cp >> 18));
+        out[(*o)++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        out[(*o)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[(*o)++] = (char)(0x80u | (cp & 0x3Fu));
+    }
+}
+
+// MSBT text (UTF-16LE) -> clean single-line UTF-8. Tags are dropped, and so is everything a phone font
+// draws as an empty box: control codes, the game's private-use button glyphs, lone surrogates,
+// U+FFFD and BOMs. Runs of spaces collapse; leading/trailing spaces are trimmed.
 static void utf16le_to_utf8_clean(const uint8_t *p, size_t max_bytes, char *out, size_t cap) {
     size_t i = 0, o = 0;
-    while (i + 2 <= max_bytes && o + 4 < cap) {
-        uint16_t ch = rd16le(p + i);
+    bool last_space = true;
+    if (!cap) return;
+    while (i + 2 <= max_bytes && o + 1 < cap) {
+        uint32_t ch = rd16le(p + i);
         i += 2;
         if (ch == 0) break;
-        if (ch == 0x000Eu) {  // MSBT inline control tag: u16 group, u16 tag, u16 param_bytes
+        if (ch == 0x000Eu) {  // inline tag: u16 group, u16 type, u16 param bytes, params
             if (i + 6 > max_bytes) break;
             uint16_t param_len = rd16le(p + i + 4);
             i += 6 + param_len;
             continue;
         }
-        if (ch == 0x000Fu) {  // MSBT closing tag: u16 group, u16 tag
+        if (ch == 0x000Fu) {  // closing tag: u16 group, u16 type
             if (i + 4 > max_bytes) break;
             i += 4;
             continue;
         }
-        if (ch == '\n' || ch == '\r') ch = ' ';
-        if (ch < 0x80u) {
-            out[o++] = (char)ch;
-        } else if (ch < 0x800u) {
-            out[o++] = (char)(0xC0u | (ch >> 6));
-            out[o++] = (char)(0x80u | (ch & 0x3Fu));
-        } else if (ch >= 0xD800u && ch <= 0xDBFFu && i + 2 <= max_bytes) {
+        if (ch >= 0xD800u && ch <= 0xDBFFu) {
+            if (i + 2 > max_bytes) break;
             uint16_t lo = rd16le(p + i);
-            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                i += 2;
-                uint32_t cp = 0x10000u + ((((uint32_t)ch - 0xD800u) << 10) | ((uint32_t)lo - 0xDC00u));
-                if (o + 5 < cap) {
-                    out[o++] = (char)(0xF0u | (cp >> 18));
-                    out[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-                    out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-                    out[o++] = (char)(0x80u | (cp & 0x3Fu));
-                }
-            }
-        } else {
-            out[o++] = (char)(0xE0u | (ch >> 12));
-            out[o++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
-            out[o++] = (char)(0x80u | (ch & 0x3Fu));
+            if (lo < 0xDC00u || lo > 0xDFFFu) continue;
+            i += 2;
+            ch = 0x10000u + (((ch - 0xD800u) << 10) | (lo - 0xDC00u));
+            if (ch >= 0xF0000u) continue;  // supplementary private use
+        } else if (ch >= 0xDC00u && ch <= 0xDFFFu) {
+            continue;
         }
+        if (ch == '\n' || ch == '\r' || ch == '\t' || ch == 0x3000u || ch == 0x00A0u) ch = ' ';
+        if (ch < 0x20u || (ch >= 0x7Fu && ch < 0xA0u) || (ch >= 0xE000u && ch <= 0xF8FFu) ||
+            ch == 0xFFFDu || ch == 0xFEFFu || ch == 0xFFFFu || ch == 0xFFFEu || (ch >= 0x200Bu && ch <= 0x200Fu))
+            continue;
+        if (ch == ' ') {
+            if (last_space) continue;
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        put_utf8(out, &o, cap, ch);
     }
+    while (o > 0 && out[o - 1] == ' ') o--;
     out[o] = 0;
 }
 
-static void parse_msbt_actor_names(const uint8_t *d, size_t n) {
-    if (!d || n < 0x20 || memcmp(d, "MsgStdBn", 8)) return;
-    if (rd16le(d + 8) != 0xFEFFu) return;  // little-endian UTF-16LE (Switch)
+// Calls each(label, text) for every label of one MSBT file.
+static int parse_msbt(const uint8_t *d, size_t n, void (*each)(void *ud, const char *label, const char *text), void *ud) {
+    if (!d || n < 0x20 || memcmp(d, "MsgStdBn", 8)) return 0;
+    if (rd16le(d + 8) != 0xFEFFu) return 0;  // UTF-16LE on Switch
+    if (d[0x0C] != 1) return 0;               // encoding byte: 1 = UTF-16
     uint16_t nsec = rd16le(d + 0x0E);
     const uint8_t *lbl1 = NULL, *txt2 = NULL;
     size_t lbl1_sz = 0, txt2_sz = 0;
@@ -674,33 +820,54 @@ static void parse_msbt_actor_names(const uint8_t *d, size_t n) {
         else if (!memcmp(d + pos, "TXT2", 4)) { txt2 = d + body; txt2_sz = ssz; }
         pos = body + ((ssz + 15u) & ~15u);
     }
-    if (!lbl1 || !txt2 || lbl1_sz < 4 || txt2_sz < 4) return;
+    if (!lbl1 || !txt2 || lbl1_sz < 4 || txt2_sz < 4) return 0;
     uint32_t ngroups = rd32le(lbl1);
     uint32_t nmsgs = rd32le(txt2);
-    if (4u + (size_t)ngroups * 8u > lbl1_sz || 4u + (size_t)nmsgs * 4u > txt2_sz) return;
+    if (4u + (size_t)ngroups * 8u > lbl1_sz || 4u + (size_t)nmsgs * 4u > txt2_sz) return 0;
 
+    int got = 0;
     for (uint32_t g = 0; g < ngroups; g++) {
-        uint32_t cnt = rd32le(lbl1 + 4 + g * 8);
-        uint32_t off = rd32le(lbl1 + 8 + g * 8);
-        for (uint32_t i = 0; i < cnt && off + 5 <= lbl1_sz; i++) {
+        uint32_t cnt = rd32le(lbl1 + 4 + (size_t)g * 8);
+        size_t off = rd32le(lbl1 + 8 + (size_t)g * 8);
+        for (uint32_t k = 0; k < cnt && off + 1 <= lbl1_sz; k++) {
             uint8_t l = lbl1[off++];
             if (off + l + 4 > lbl1_sz) break;
-            if (l > 5 && l < 80 && !memcmp(lbl1 + off + l - 5, "_Name", 5)) {
-                uint32_t idx = rd32le(lbl1 + off + l);
-                if (idx < nmsgs) {
-                    uint32_t toff = rd32le(txt2 + 4 + idx * 4);
-                    if (toff < txt2_sz) {
-                        char actor[80], clean[160];
-                        memcpy(actor, lbl1 + off, l - 5);
-                        actor[l - 5] = 0;
-                        utf16le_to_utf8_clean(txt2 + toff, txt2_sz - toff, clean, sizeof clean);
-                        add_name_entry(actor, clean);
+            uint32_t idx = rd32le(lbl1 + off + l);
+            if (l > 0 && idx < nmsgs) {
+                uint32_t toff = rd32le(txt2 + 4 + (size_t)idx * 4);
+                uint32_t tend = idx + 1 < nmsgs ? rd32le(txt2 + 4 + (size_t)(idx + 1) * 4) : (uint32_t)txt2_sz;
+                if (toff < txt2_sz) {
+                    if (tend > txt2_sz || tend < toff) tend = (uint32_t)txt2_sz;
+                    char label[260], clean[200];
+                    memcpy(label, lbl1 + off, l);
+                    label[l] = 0;
+                    utf16le_to_utf8_clean(txt2 + toff, tend - toff, clean, sizeof clean);
+                    if (clean[0]) {
+                        each(ud, label, clean);
+                        got++;
                     }
                 }
             }
-            off += l + 4;
+            off += (size_t)l + 4;
         }
     }
+    return got;
+}
+
+static void each_actor_name(void *ud, const char *label, const char *text) {
+    (void)ud;
+    size_t l = strlen(label);
+    if (l > 5 && !strcmp(label + l - 5, "_Name")) {
+        char actor[256];
+        memcpy(actor, label, l - 5);
+        actor[l - 5] = 0;
+        table_add(&g_msg.names, actor, text);
+    }
+}
+
+static void each_place(void *ud, const char *label, const char *text) {
+    (void)ud;
+    table_add(&g_msg.places, label, text);
 }
 
 static const char *preferred_bootup_pack(void) {
@@ -708,6 +875,8 @@ static const char *preferred_bootup_pack(void) {
     if (!lang) return NULL;
     static const struct { const char *code, *pack; } map[] = {
         {"en-US", "Pack/Bootup_USen.pack"},
+        {"en", "Pack/Bootup_USen.pack"},
+        {"en-GB", "Pack/Bootup_EUen.pack"},
         {"ja", "Pack/Bootup_JPja.pack"},
         {"es", "Pack/Bootup_EUes.pack"},
         {"es-419", "Pack/Bootup_USes.pack"},
@@ -727,8 +896,91 @@ static const char *preferred_bootup_pack(void) {
     return NULL;
 }
 
+// Opens one Bootup_XXxx.pack and fills the tables from its Message/Msg_XXxx.product.ssarc.
+static bool load_messages_from_pack(const char *pack_path) {
+    size_t pack_sz = 0;
+    uint8_t *pack_buf = read_rom_file(pack_path, &pack_sz);
+    if (!pack_buf) return false;
+
+    size_t dec_pack_n = 0;
+    uint8_t *dec_pack = (pack_sz >= 16 && !memcmp(pack_buf, "Yaz0", 4))
+                            ? yaz0_decompress(pack_buf, pack_sz, &dec_pack_n) : NULL;
+    const uint8_t *pbuf = dec_pack ? dec_pack : pack_buf;
+    size_t psz = dec_pack ? dec_pack_n : pack_sz;
+
+    bool ok = false;
+    SarcArchive bootup;
+    if (!sarc_read(pbuf, psz, false, &bootup)) {
+        snprintf(g_msg.why, sizeof g_msg.why, "%s is not a SARC", pack_path);
+        free(dec_pack);
+        free(pack_buf);
+        return false;
+    }
+    SarcFile *msg_ssarc = NULL;
+    for (int i = 0; i < bootup.count; i++) {
+        const char *nm = bootup.files[i].name;
+        size_t len = strlen(nm);
+        if (strstr(nm, "Msg_") && len > 6 && !strcmp(nm + len - 6, ".ssarc")) {
+            msg_ssarc = &bootup.files[i];
+            break;
+        }
+    }
+    if (!msg_ssarc || !msg_ssarc->data || msg_ssarc->size < 16) {
+        snprintf(g_msg.why, sizeof g_msg.why, "no Msg_*.ssarc in %s", pack_path);
+    } else {
+        size_t dec_n = 0;
+        uint8_t *dec = !memcmp(msg_ssarc->data, "Yaz0", 4) ? yaz0_decompress(msg_ssarc->data, msg_ssarc->size, &dec_n) : NULL;
+        const uint8_t *sbuf = dec ? dec : msg_ssarc->data;
+        size_t ssz = dec ? dec_n : msg_ssarc->size;
+        SarcArchive msgs;
+        if (sarc_read(sbuf, ssz, false, &msgs)) {
+            int files = 0;
+            for (int i = 0; i < msgs.count; i++) {
+                const char *nm = msgs.files[i].name;
+                size_t len = strlen(nm);
+                if (len < 6 || strcmp(nm + len - 5, ".msbt")) continue;
+                if (strstr(nm, "ActorType/") || strstr(nm, "ActorMsg/")) {
+                    parse_msbt(msgs.files[i].data, msgs.files[i].size, each_actor_name, NULL);
+                    files++;
+                } else if (strstr(nm, "StaticMsg/Dungeon.msbt") || strstr(nm, "StaticMsg/LocationMarker.msbt")) {
+                    parse_msbt(msgs.files[i].data, msgs.files[i].size, each_place, NULL);
+                    files++;
+                }
+            }
+            if (g_msg.names.count == 0) {
+                // Unusual archive layout: take "_Name" labels from every message file.
+                for (int i = 0; i < msgs.count; i++) {
+                    const char *nm = msgs.files[i].name;
+                    size_t len = strlen(nm);
+                    if (len >= 6 && !strcmp(nm + len - 5, ".msbt")) {
+                        parse_msbt(msgs.files[i].data, msgs.files[i].size, each_actor_name, NULL);
+                        files++;
+                    }
+                }
+            }
+            g_msg.msbt_files = files;
+            sarc_free(&msgs);
+            ok = g_msg.names.count > 0;
+            if (!ok) snprintf(g_msg.why, sizeof g_msg.why, "%d msbt files, 0 names", files);
+        } else {
+            snprintf(g_msg.why, sizeof g_msg.why, "message archive unreadable (%zu bytes)", ssz);
+        }
+        free(dec);
+    }
+    sarc_free(&bootup);
+    free(dec_pack);
+    free(pack_buf);
+    if (ok) snprintf(g_msg.pack, sizeof g_msg.pack, "%s", pack_path);
+    return ok;
+}
+
 static void ensure_names_loaded_locked(void) {
-    if (g_names.tried) return;
+    if (g_msg.loaded) return;
+    uint64_t now_ms = plat_now_ns() / 1000000ull;
+    if (g_msg.tries > 0 && now_ms - g_msg.last_try_ms < 15000ull) return;
+    g_msg.last_try_ms = now_ms;
+    g_msg.tries++;
+
     static const char *const k_packs[] = {
         "Pack/Bootup_USen.pack", "Pack/Bootup_EUen.pack",
         "Pack/Bootup_USes.pack", "Pack/Bootup_EUes.pack",
@@ -739,65 +991,29 @@ static void ensure_names_loaded_locked(void) {
         "Pack/Bootup_TWzh.pack", "Pack/Bootup_KRko.pack",
         "Pack/Bootup_USpt.pack",
     };
-    uint8_t *pack_buf = NULL;
-    size_t pack_sz = 0;
-    const char *used_pack = NULL;
+    snprintf(g_msg.why, sizeof g_msg.why, "no Bootup_*.pack found in game files");
     const char *pref = preferred_bootup_pack();
-    if (pref) {
-        pack_buf = read_rom_file(pref, &pack_sz);
-        if (pack_buf) used_pack = pref;
-    }
-    for (size_t i = 0; !pack_buf && i < sizeof(k_packs) / sizeof(k_packs[0]); i++) {
+    bool ok = pref && load_messages_from_pack(pref);
+    for (size_t i = 0; !ok && i < sizeof(k_packs) / sizeof(k_packs[0]); i++) {
         if (pref && !strcmp(pref, k_packs[i])) continue;
-        pack_buf = read_rom_file(k_packs[i], &pack_sz);
-        if (pack_buf) used_pack = k_packs[i];
+        table_free(&g_msg.names);
+        table_free(&g_msg.places);
+        ok = load_messages_from_pack(k_packs[i]);
     }
-    if (!pack_buf) return;
-    g_names.tried = true;
-
-    size_t dec_pack_n = 0;
-    uint8_t *dec_pack = (pack_sz >= 16 && !memcmp(pack_buf, "Yaz0", 4))
-                            ? yaz0_decompress(pack_buf, pack_sz, &dec_pack_n) : NULL;
-    const uint8_t *pbuf = dec_pack ? dec_pack : pack_buf;
-    size_t psz = dec_pack ? dec_pack_n : pack_sz;
-
-    int msbt_files = 0;
-    SarcArchive bootup;
-    if (!sarc_read(pbuf, psz, false, &bootup)) { free(dec_pack); free(pack_buf); return; }
-    SarcFile *msg_ssarc = NULL;
-    for (int i = 0; i < bootup.count; i++) {
-        if (!strncmp(bootup.files[i].name, "Message/Msg_", 12)) {
-            msg_ssarc = &bootup.files[i];
-            break;
-        }
+    if (!ok) {
+        table_free(&g_msg.names);
+        table_free(&g_msg.places);
+        LOG("[thor] item names unavailable (try %d): %s\n", g_msg.tries, g_msg.why);
+        return;
     }
-    if (msg_ssarc && msg_ssarc->data && msg_ssarc->size >= 16) {
-        size_t dec_n = 0;
-        uint8_t *dec = !memcmp(msg_ssarc->data, "Yaz0", 4)
-                           ? yaz0_decompress(msg_ssarc->data, msg_ssarc->size, &dec_n)
-                           : NULL;
-        const uint8_t *sbuf = dec ? dec : msg_ssarc->data;
-        size_t ssz = dec ? dec_n : msg_ssarc->size;
-        SarcArchive msgs;
-        if (sarc_read(sbuf, ssz, false, &msgs)) {
-            for (int i = 0; i < msgs.count; i++) {
-                const char *nm = msgs.files[i].name;
-                size_t len = strlen(nm);
-                if ((!strncmp(nm, "ActorType/", 10) || !strncmp(nm, "ActorMsg/", 9)) &&
-                    len > 5 && !strcmp(nm + len - 5, ".msbt")) {
-                    parse_msbt_actor_names(msgs.files[i].data, msgs.files[i].size);
-                    msbt_files++;
-                }
-            }
-            sarc_free(&msgs);
-        }
-        free(dec);
-    }
-    sarc_free(&bootup);
-    free(dec_pack);
-    free(pack_buf);
-    if (g_names.count > 1) qsort(g_names.entries, (size_t)g_names.count, sizeof(*g_names.entries), name_entry_cmp);
-    LOG("[thor] loaded %d item names from %s (%d msbt files)\n", g_names.count, used_pack ? used_pack : "?", msbt_files);
+    if (g_msg.names.count > 1)
+        qsort(g_msg.names.entries, (size_t)g_msg.names.count, sizeof(*g_msg.names.entries), name_entry_cmp);
+    if (g_msg.places.count > 1)
+        qsort(g_msg.places.entries, (size_t)g_msg.places.count, sizeof(*g_msg.places.entries), name_entry_cmp);
+    g_msg.loaded = true;
+    g_msg.why[0] = 0;
+    LOG("[thor] loaded %d item names, %d place names from %s (%d msbt files)\n",
+        g_msg.names.count, g_msg.places.count, g_msg.pack, g_msg.msbt_files);
 }
 
 static void format_fallback_name(const char *actor, char *out, size_t cap) {
@@ -819,14 +1035,31 @@ const char *thor_lookup_item_name(const char *actor, char *out, size_t out_cap) 
     if (!actor || !actor[0]) return out;
     pthread_mutex_lock(&g_names_lock);
     ensure_names_loaded_locked();
-    const char *found = NULL;
-    if (g_names.count > 0) {
-        ThorNameEntry key = {.actor = (char *)actor};
-        ThorNameEntry *e = (ThorNameEntry *)bsearch(&key, g_names.entries, (size_t)g_names.count, sizeof(key), name_entry_cmp);
-        if (e) found = e->name;
-    }
+    const char *found = table_find(&g_msg.names, actor);
     if (found && found[0]) snprintf(out, out_cap, "%s", found);
     pthread_mutex_unlock(&g_names_lock);
     if (!out[0]) format_fallback_name(actor, out, out_cap);
     return out;
+}
+
+bool thor_lookup_place_name(const char *label, char *out, size_t out_cap) {
+    if (!out || !out_cap) return false;
+    out[0] = 0;
+    if (!label || !label[0]) return false;
+    pthread_mutex_lock(&g_names_lock);
+    ensure_names_loaded_locked();
+    const char *found = table_find(&g_msg.places, label);
+    if (found && found[0]) snprintf(out, out_cap, "%s", found);
+    pthread_mutex_unlock(&g_names_lock);
+    return out[0] != 0;
+}
+
+void thor_names_status(char *out, size_t cap) {
+    if (!out || !cap) return;
+    pthread_mutex_lock(&g_names_lock);
+    if (g_msg.loaded)
+        snprintf(out, cap, "%d names, %d places (%s)", g_msg.names.count, g_msg.places.count, g_msg.pack);
+    else
+        snprintf(out, cap, "names not loaded: %s", g_msg.tries ? g_msg.why : "not tried yet");
+    pthread_mutex_unlock(&g_names_lock);
 }

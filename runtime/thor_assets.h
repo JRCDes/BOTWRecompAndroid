@@ -25,6 +25,20 @@ const char *thor_lookup_item_name(const char *actor, char *out, size_t out_cap);
 // Caller frees *out_grid with free().
 bool thor_decode_tower_regions(int dim, int **out_grid);
 
+// The game's own fog-of-war map art: MapTex1_<Col>-<Row>_<bits>.sbmaptex variants.
+// thor_map_tile_mask: the 15-bit tower mask that touches the tile (0 = always shown), or -1 when the
+// romfs has no reveal variants. thor_decode_map_tile_reveal picks the variant for `reveal` (a mask of
+// activated towers, bit i = MapTower_(i+1)); reveal < 0 decodes the fully revealed tile.
+int thor_map_tile_mask(int col, int row);
+bool thor_map_has_reveal_variants(void);
+bool thor_decode_map_tile_reveal(int col, int row, int max_dim, int reveal, int *out_w, int *out_h, uint32_t **out_argb);
+
+// Shrine and place names from StaticMsg/Dungeon.msbt and StaticMsg/LocationMarker.msbt ("Dungeon000" -> shrine).
+bool thor_lookup_place_name(const char *label, char *out, size_t out_cap);
+
+// One line describing whether item names loaded, for the companion's diagnostics.
+void thor_names_status(char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif
