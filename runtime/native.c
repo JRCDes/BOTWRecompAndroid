@@ -556,6 +556,27 @@ static void trace_output160(uint64_t descriptor, uint64_t source, uint64_t lr, c
 }
 static int trace_output160_entry(Cpu *c) { trace_output160(c->x[2], c->x[0], c->x[30], "entry"); return 0; }
 static int trace_output160_load(Cpu *c) { trace_output160(c->x[20], c->x[24], c->x[30], "load (x30 is scratch)"); return 0; }
+// Durability probe (1.9.0, temporary): the weapon's "copy its life into the pouch" function (0x70007a9d38) and
+// uking::ui::PauseMenuDataMgr's setEquippedWeaponValue (0x7000d93cb8: w1 the value, w2 the type) log who called
+// them, each caller once (logcat "[durability-probe]"): the code that takes durability off a weapon is one of them.
+static void durability_probe(const char *what, uint64_t lr, uint64_t self, int64_t value, int64_t type) {
+    static uint64_t seen[64];
+    static int nseen;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    bool fresh = true;
+    for (int i = 0; i < nseen; i++)
+        if (seen[i] == lr) { fresh = false; break; }
+    if (fresh && nseen < 64) seen[nseen++] = lr;
+    pthread_mutex_unlock(&lock);
+    if (fresh) LOG("[durability-probe] %s from %#llx self=%#llx value=%lld type=%lld\n", what, (unsigned long long)lr,
+                   (unsigned long long)self, (long long)value, (long long)type);
+}
+static int probe_weapon_sync(Cpu *c) { durability_probe("weapon sync", c->x[30], c->x[0], -1, -1); return 0; }
+static int probe_equip_value(Cpu *c) {
+    durability_probe("set equipped value", c->x[30], c->x[0], (int32_t)c->x[1], (int32_t)c->x[2]);
+    return 0;
+}
 typedef struct { int version; uint64_t addr, alt; uint32_t word; int (*fn)(Cpu *); const char *what; } Fix;
 static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset in main)
     {100, 0x70010c1aa0, 0x70010c1ad8, 0xf9400008, fix_clustered_100, "ClusteredRenderer teardown"},
@@ -612,6 +633,8 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {182, 0x7000c03d98, 0x7000c03da8, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
     {182, 0x7000c03db0, 0x7000c03dc0, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
     {190, 0x7000e9487c, 0, 0xa9bd7bfd, fix_frame_wait, "frame wait"},
+    {190, 0x70007a9d38, 0, 0xa9bd7bfd, probe_weapon_sync, "durability probe: weapon sync"},
+    {190, 0x7000d93cb8, 0, 0x71000c5f, probe_equip_value, "durability probe: set equipped value"},
     {190, 0x700151d494, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {190, 0x7000eb4a44, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {190, 0x7000eb2d5c, 0, 0x2d470801, fix_lookat, "view camera (co-op names)"},
