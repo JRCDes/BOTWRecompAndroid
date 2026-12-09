@@ -5,15 +5,12 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
-import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
 import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -49,26 +46,39 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Dual-screen companion controller & Sheikah Slate telemetry dashboard for AYN Thor's bottom 1240x1080 display.
- * Uses FLAG_NOT_FOCUSABLE on the Presentation window so touching the bottom screen never steals gamepad focus
- * from SDLActivity on the primary top display.
+ * Clean hardware-accelerated Sheikah Slate companion on AYN Thor's bottom 1240x1080 display.
+ * Uses zero View.LAYER_TYPE_SOFTWARE surfaces (preventing Display 1 HWUI black-square strobing)
+ * and FLAG_NOT_FOCUSABLE so touch interactions never steal controller focus from Display 0.
  */
 final class ThorPresentation implements DisplayManager.DisplayListener {
     private static final String TAG = "ThorPresentation";
 
-    // Palette matched to BOTW's in-game Pause Menu (dark charcoal-slate + champagne-ivory highlights, Sheikah cyan for runes/equipped).
-    private static final int BG_ROOT = 0xFF0E1013;
-    private static final int BG_CARD = 0xFF16191E;
-    private static final int BG_CARD_ALT = 0xFF1D2128;
-    private static final int CYAN = 0xFF47C5F6;
-    private static final int CYAN_DIM = 0xFF343842;
-    private static final int BORDER_ACTIVE = 0xFFE8D08C;
-    private static final int GOLD = 0xFFE8D08C;
-    private static final int TEXT_PRIMARY = 0xFFF3EFE2;
-    private static final int TEXT_MUTED = 0xFF9EA2AB;
+    // Sheikah Slate palette (obsidian charcoal, luminous cyan, Champion gold, warm parchment text).
+    private static final int BG_ROOT = 0xFF0A0E14;
+    private static final int BG_CARD = 0xFF121822;
+    private static final int BG_CARD_ALT = 0xFF192230;
+    private static final int CYAN = 0xFF36CEFF;
+    private static final int CYAN_DIM = 0xFF234357;
+    private static final int GOLD = 0xFFE9CF84;
+    private static final int TEXT_PRIMARY = 0xFFF3EFE0;
+    private static final int TEXT_MUTED = 0xFF8FA2B2;
     private static final int GREEN = 0xFF6CD992;
     private static final int AMBER = 0xFFEAB354;
     private static final int RED = 0xFFE66D6D;
+
+    private static final int QA_FPS_MODE = 1;
+    private static final int QA_SHOW_FPS = 2;
+    private static final int QA_SHADOWS = 3;
+    private static final int QA_THERMAL_CAP = 4;
+    private static final int QA_APP_MENU = 5;
+    private static final int QA_CAM_SENS = 6;
+    private static final int QA_CAM_CURVE = 7;
+    private static final int QA_GAME_PAUSE = 8;
+
+    private static final int USE_SELECT_RUNE = 1;
+    private static final int USE_ACTIVATE_RUNE = 2;
+    private static final int USE_ACTIVE_RUNE_L = 3;
+    private static final int USE_EQUIP_SLOT = 4;
 
     private static native String nativeCompanionState();
     private static native void nativeQuickAction(int action, int value);
@@ -78,17 +88,12 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
     private static native String nativeInventoryState();
     private static native int nativeUseItem(int action, int param);
 
-    private static final int USE_SELECT_RUNE = 1;
-    private static final int USE_ACTIVATE_RUNE = 2;
-    private static final int USE_ACTIVE_RUNE_L = 3;
-    private static final int USE_EQUIP_SLOT = 4;
-
     private final BOTWRecompAndroidActivity activity;
     private final DisplayManager displayManager;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean resumed;
     private volatile int mode = -1; // -1 auto, 1 on, 0 off
-    private CompanionPresentation presentation;
+    private SlatePresentation presentation;
 
     private final Runnable refreshTick = new Runnable() {
         @Override
@@ -165,11 +170,11 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
         dismiss();
         try {
-            presentation = new CompanionPresentation(activity, target);
+            presentation = new SlatePresentation(activity, target, () -> setMode(0));
             presentation.show();
             ui.removeCallbacks(refreshTick);
             ui.post(refreshTick);
-            Log.i(TAG, "attached bottom-screen companion to display " + target.getDisplayId() + " (" + target.getName() + ")");
+            Log.i(TAG, "attached Sheikah Slate companion to display " + target.getDisplayId() + " (" + target.getName() + ")");
         } catch (Throwable t) {
             Log.w(TAG, "presentation show failed: " + t);
             presentation = null;
@@ -184,21 +189,20 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
     }
 
-    /** Compact directional compass widget rotated by live Link heading. */
+    /** Hardware-accelerated directional compass indicator. */
     private static final class CompassView extends View {
         private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint cross = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint arrow = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
-        private float headingDeg = 0f;
-        private boolean hasHeading = false;
+        private float headingDeg;
+        private boolean hasHeading;
 
         CompassView(Context ctx) {
             super(ctx);
-            setLayerType(View.LAYER_TYPE_SOFTWARE, null);
             ring.setStyle(Paint.Style.STROKE);
-            ring.setStrokeWidth(3.5f);
+            ring.setStrokeWidth(3f);
             ring.setColor(CYAN);
             cross.setStyle(Paint.Style.STROKE);
             cross.setStrokeWidth(1.5f);
@@ -206,14 +210,14 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             arrow.setStyle(Paint.Style.FILL);
             arrow.setColor(GOLD);
             label.setColor(TEXT_MUTED);
-            label.setTextSize(22f);
+            label.setTextSize(20f);
             label.setTextAlign(Paint.Align.CENTER);
             label.setTypeface(Typeface.DEFAULT_BOLD);
         }
 
         void setHeading(double deg, boolean valid) {
             float f = (float) deg;
-            if (hasHeading == valid && Math.abs(headingDeg - f) < 0.5f) return;
+            if (hasHeading == valid && Math.abs(headingDeg - f) < 1.0f) return;
             hasHeading = valid;
             headingDeg = f;
             invalidate();
@@ -223,9 +227,9 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         protected void onDraw(Canvas c) {
             float w = getWidth(), h = getHeight();
             float cx = w * 0.5f, cy = h * 0.54f;
-            float r = Math.min(w, h) * 0.36f;
+            float r = Math.min(w, h) * 0.35f;
             c.drawCircle(cx, cy, r, ring);
-            c.drawCircle(cx, cy, r * 0.58f, cross);
+            c.drawCircle(cx, cy, r * 0.55f, cross);
             c.drawLine(cx - r, cy, cx + r, cy, cross);
             c.drawLine(cx, cy - r, cx, cy + r, cross);
             c.drawText("N", cx, cy - r - 8f, label);
@@ -246,28 +250,32 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
     }
 
     /**
-     * Interactive 2D Sheikah Slate map for Hyrule MainField coordinates (x, z in [-5000, 5000]).
-     * Decodes real MapTex1_<Col>-<Row>.sbmaptex tiles from user's RomFS on demand and renders crisp
-     * Sheikah Slate markers, FOV cone, trail, 1-finger pan, and pinch zoom without taking focus.
+     * Hardware-accelerated interactive Sheikah Slate map over MainField [-5000, 5000].
+     * Unactivated tower regions remain veiled until each MapTower_01..15 flag activates.
      */
-    private static final class HyruleMapView extends View {
-        private static final float WORLD_HALF_W = 5000f;
-        private static final float WORLD_HALF_H = 5000f;
+    private static final class SheikahMapView extends View {
+        private static final float WORLD_HALF = 5000f;
         private static final int GRID_N = 10;
         private static final int REGION_DIM = 128;
-        private static final int OVERVIEW_TILE_PX = 128;
+        private static final int OVERVIEW_PX = 128;
         private static final int TRAIL_CAP = 180;
 
         private static final class Landmark {
             final String name;
             final float x, z;
-            final int kind; // 0 = town/region, 1 = tower, 2 = castle
+            final int kind; // 0 town/area, 1 tower, 2 castle
+            final int towerBit; // 0..14 when MapTower_XX known, -1 otherwise
 
             Landmark(String name, float x, float z, int kind) {
+                this(name, x, z, kind, -1);
+            }
+
+            Landmark(String name, float x, float z, int kind, int towerBit) {
                 this.name = name;
                 this.x = x;
                 this.z = z;
                 this.kind = kind;
+                this.towerBit = towerBit;
             }
         }
 
@@ -296,14 +304,12 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 new Landmark("Eventide", 4700f, 3620f, 0)
         };
 
-        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bgPaint = new Paint();
         private final Paint tilePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
-        private final Paint tileScrimPaint = new Paint();
-        private final Paint gridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint majorGridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint slateCornerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fogPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Paint veilPaint = new Paint();
+        private final Paint gridPaint = new Paint();
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint towerGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint towerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint towerLockedPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -315,8 +321,9 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private final Paint conePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint playerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint playerOutlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint playerGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint playerGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint statusPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
         private final Path playerPath = new Path();
         private final Path towerPath = new Path();
         private final Path trailPath = new Path();
@@ -326,105 +333,90 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
         private final float[] trailX = new float[TRAIL_CAP];
         private final float[] trailZ = new float[TRAIL_CAP];
-        private int trailHead = 0;
-        private int trailCount = 0;
+        private int trailHead, trailCount;
 
-        private float camX = -950f;
-        private float camZ = 1950f;
-        private float zoom = 1.6f; // 1.0 = whole Hyrule, up to 8.5
+        private float camX = -950f, camZ = 1950f, zoom = 1.6f;
         private boolean followPlayer = true;
-
-        private boolean inGame;
-        private boolean worldReady;
+        private boolean inGame, worldReady;
         private String mapName = "";
-        private float playerX, playerY, playerZ;
-        private float headingDeg;
+        private float playerX, playerZ, headingDeg;
         private boolean hasHeading;
         private int towersMask = -1;
-        private int fogTowersMask = -2;
+        private int fogBuiltForMask = -2;
         private volatile int[] regionGrid;
         private Bitmap fogBitmap;
 
         private final ExecutorService tileExec = Executors.newSingleThreadExecutor();
         private final Handler mainUi = new Handler(Looper.getMainLooper());
         private final Bitmap[][] overviewTiles = new Bitmap[GRID_N][GRID_N];
-        private boolean overviewRequested = false;
         private final LruCache<Integer, Bitmap> hiTiles = new LruCache<>(24);
         private final Set<Integer> pendingTiles = Collections.synchronizedSet(new HashSet<>());
-        private volatile boolean destroyed = false;
+        private volatile boolean destroyed;
 
         private final ScaleGestureDetector scaleDetector;
         private float lastTouchX, lastTouchY;
         private boolean dragging;
         private Runnable onModeChanged;
 
-        HyruleMapView(Context ctx) {
+        SheikahMapView(Context ctx) {
             super(ctx);
-            setLayerType(View.LAYER_TYPE_SOFTWARE, null);
-            bgPaint.setColor(0xFF07111B);
-            tileScrimPaint.setColor(0x1604101A);
-            gridPaint.setColor(0x1843C6F7);
+            bgPaint.setColor(0xFF071019);
+            veilPaint.setColor(0xDC060D15);
+            gridPaint.setColor(0x1E36CEFF);
             gridPaint.setStrokeWidth(1f);
-            majorGridPaint.setColor(0x3643C6F7);
-            majorGridPaint.setStrokeWidth(1.5f);
-            majorGridPaint.setPathEffect(new DashPathEffect(new float[]{6f, 6f}, 0f));
 
             borderPaint.setStyle(Paint.Style.STROKE);
             borderPaint.setStrokeWidth(2f);
-            borderPaint.setColor(0x6643C6F7);
-
-            slateCornerPaint.setStyle(Paint.Style.STROKE);
-            slateCornerPaint.setStrokeWidth(3f);
-            slateCornerPaint.setColor(0xAA43C6F7);
+            borderPaint.setColor(0x6636CEFF);
 
             towerGlowPaint.setStyle(Paint.Style.STROKE);
             towerGlowPaint.setStrokeWidth(2f);
-            towerGlowPaint.setColor(0x8833D6FF);
+            towerGlowPaint.setColor(0x8836CEFF);
 
             towerPaint.setStyle(Paint.Style.FILL);
-            towerPaint.setColor(0xFF33D6FF);
+            towerPaint.setColor(CYAN);
 
             towerLockedPaint.setStyle(Paint.Style.STROKE);
             towerLockedPaint.setStrokeWidth(2f);
-            towerLockedPaint.setColor(0x99E0B050);
+            towerLockedPaint.setColor(0xBBE9B957);
 
             townPaint.setStyle(Paint.Style.STROKE);
-            townPaint.setStrokeWidth(2.2f);
-            townPaint.setColor(0xFFE7C573);
+            townPaint.setStrokeWidth(2f);
+            townPaint.setColor(GOLD);
 
             castlePaint.setStyle(Paint.Style.STROKE);
-            castlePaint.setStrokeWidth(2.6f);
-            castlePaint.setColor(0xFFF06A6A);
+            castlePaint.setStrokeWidth(2.5f);
+            castlePaint.setColor(RED);
 
-            labelShadowPaint.setColor(0xDD040B12);
-            labelShadowPaint.setTextSize(19f);
+            labelShadowPaint.setColor(0xDD040A10);
+            labelShadowPaint.setTextSize(18f);
             labelShadowPaint.setTextAlign(Paint.Align.CENTER);
             labelShadowPaint.setTypeface(Typeface.DEFAULT_BOLD);
 
-            labelPaint.setColor(0xFFE3F5FC);
-            labelPaint.setTextSize(19f);
+            labelPaint.setColor(0xFFE8F7FE);
+            labelPaint.setTextSize(18f);
             labelPaint.setTextAlign(Paint.Align.CENTER);
             labelPaint.setTypeface(Typeface.DEFAULT_BOLD);
 
             trailPaint.setStyle(Paint.Style.STROKE);
             trailPaint.setStrokeWidth(3f);
-            trailPaint.setColor(0x9933D6FF);
+            trailPaint.setColor(0x9936CEFF);
             trailPaint.setStrokeCap(Paint.Cap.ROUND);
             trailPaint.setStrokeJoin(Paint.Join.ROUND);
 
             conePaint.setStyle(Paint.Style.FILL);
-            conePaint.setColor(0x3633D6FF);
+            conePaint.setColor(0x3436CEFF);
 
-            playerGlow.setStyle(Paint.Style.FILL);
-            playerGlow.setColor(0x3033D6FF);
+            playerGlowPaint.setStyle(Paint.Style.FILL);
+            playerGlowPaint.setColor(0x3436CEFF);
 
             playerOutlinePaint.setStyle(Paint.Style.STROKE);
             playerOutlinePaint.setStrokeWidth(3.5f);
             playerOutlinePaint.setStrokeJoin(Paint.Join.ROUND);
-            playerOutlinePaint.setColor(0xFF08131C);
+            playerOutlinePaint.setColor(0xFF071019);
 
             playerPaint.setStyle(Paint.Style.FILL);
-            playerPaint.setColor(0xFFF5D77F);
+            playerPaint.setColor(GOLD);
 
             statusPaint.setColor(TEXT_MUTED);
             statusPaint.setTextSize(22f);
@@ -438,7 +430,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     return true;
                 }
             });
-            startOverviewDecode();
+            startAssetDecode();
         }
 
         void destroy() {
@@ -459,9 +451,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             }
         }
 
-        private void startOverviewDecode() {
-            if (overviewRequested || destroyed) return;
-            overviewRequested = true;
+        private void startAssetDecode() {
             tileExec.execute(() -> {
                 if (!destroyed) {
                     try {
@@ -470,7 +460,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                             mainUi.post(() -> {
                                 if (destroyed) return;
                                 regionGrid = reg;
-                                fogTowersMask = -2;
+                                fogBuiltForMask = -2;
                                 rebuildFogBitmap();
                                 invalidate();
                             });
@@ -481,7 +471,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     for (int c = 0; c < GRID_N && !destroyed; c++) {
                         int[] raw;
                         try {
-                            raw = nativeMapTile(c, r, OVERVIEW_TILE_PX);
+                            raw = nativeMapTile(c, r, OVERVIEW_PX);
                         } catch (Throwable t) {
                             raw = null;
                         }
@@ -559,23 +549,23 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
 
         void updateTelemetry(boolean inGame, boolean worldReady, String map,
-                             double x, double y, double z, double hdg, boolean hasH, int towers) {
-            float fx = (float) x, fy = (float) y, fz = (float) z;
+                             double x, double z, double hdg, boolean hasH, int towers) {
+            float fx = (float) x, fz = (float) z;
             float fh = hasH ? (float) hdg : this.headingDeg;
             boolean effHasH = this.hasHeading || hasH;
             int nextTowers = (inGame && worldReady && towers >= 0) ? (towers & 0x7FFF) : -1;
             boolean towersChanged = this.towersMask != nextTowers;
             boolean dirty = this.inGame != inGame || this.worldReady != worldReady || towersChanged
                     || !TextUtils.equals(this.mapName, map)
-                    || Math.abs(this.playerX - fx) > 0.5f || Math.abs(this.playerZ - fz) > 0.5f
-                    || (effHasH && Math.abs(this.headingDeg - fh) > 1.0f);
+                    || Math.abs(this.playerX - fx) > 2.0f || Math.abs(this.playerZ - fz) > 2.0f
+                    || (effHasH && Math.abs(this.headingDeg - fh) > 2.5f);
+
             this.inGame = inGame;
             this.worldReady = worldReady;
             this.towersMask = nextTowers;
             if (towersChanged) rebuildFogBitmap();
             this.mapName = map != null ? map : "";
             this.playerX = fx;
-            this.playerY = fy;
             this.playerZ = fz;
             if (hasH) {
                 this.headingDeg = fh;
@@ -592,12 +582,11 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     float dz = this.playerZ - trailZ[prevIdx];
                     float d2 = dx * dx + dz * dz;
                     if (d2 > 450f * 450f) {
-                        // Teleport / shrine warp resets breadcrumb line
                         trailCount = 0;
                         trailHead = 0;
                         dirty = true;
                     }
-                    if (trailCount == 0 || d2 >= 25f * 25f) {
+                    if (trailCount == 0 || d2 >= 30f * 30f) {
                         pushTrail(this.playerX, this.playerZ);
                         dirty = true;
                     }
@@ -605,15 +594,13 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     pushTrail(this.playerX, this.playerZ);
                     dirty = true;
                 }
-                if (followPlayer) {
-                    if (Math.abs(camX - this.playerX) > 1f || Math.abs(camZ - this.playerZ) > 1f) {
-                        camX = this.playerX;
-                        camZ = this.playerZ;
-                        dirty = true;
-                    }
+                if (followPlayer && (Math.abs(camX - this.playerX) > 2.0f || Math.abs(camZ - this.playerZ) > 2.0f)) {
+                    camX = this.playerX;
+                    camZ = this.playerZ;
+                    dirty = true;
                 }
             }
-            if (dirty) invalidate();
+            if (dirty && getVisibility() == View.VISIBLE) invalidate();
         }
 
         private void pushTrail(float x, float z) {
@@ -638,8 +625,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 if (Math.abs(dx) > 2f || Math.abs(dy) > 2f) {
                     float scale = pixelsPerMeter();
                     if (scale > 0f) {
-                        camX = clamp(camX - dx / scale, -WORLD_HALF_W, WORLD_HALF_W);
-                        camZ = clamp(camZ - dy / scale, -WORLD_HALF_H, WORLD_HALF_H);
+                        camX = clamp(camX - dx / scale, -WORLD_HALF, WORLD_HALF);
+                        camZ = clamp(camZ - dy / scale, -WORLD_HALF, WORLD_HALF);
                         if (followPlayer) {
                             followPlayer = false;
                             if (onModeChanged != null) onModeChanged.run();
@@ -656,14 +643,19 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             return super.onTouchEvent(ev);
         }
 
+        private int regionAtWorld(float wx, float wz) {
+            int[] grid = regionGrid;
+            if (grid == null) return -1;
+            int ix = Math.max(0, Math.min(REGION_DIM - 1, (int) ((wx + WORLD_HALF) / (WORLD_HALF * 2f) * REGION_DIM)));
+            int iz = Math.max(0, Math.min(REGION_DIM - 1, (int) ((wz + WORLD_HALF) / (WORLD_HALF * 2f) * REGION_DIM)));
+            return grid[iz * REGION_DIM + ix];
+        }
+
         private boolean isRegionLit(float wx, float wz) {
             int mask = towersMask;
-            int[] grid = regionGrid;
-            if (mask < 0 || grid == null) return true;
+            if (mask < 0) return false;
             if (mask == 0x7FFF) return true;
-            int ix = Math.max(0, Math.min(REGION_DIM - 1, (int) ((wx + WORLD_HALF_W) / (WORLD_HALF_W * 2f) * REGION_DIM)));
-            int iz = Math.max(0, Math.min(REGION_DIM - 1, (int) ((wz + WORLD_HALF_H) / (WORLD_HALF_H * 2f) * REGION_DIM)));
-            int rid = grid[iz * REGION_DIM + ix];
+            int rid = regionAtWorld(wx, wz);
             return rid >= 0 && rid < 15 && ((mask & (1 << rid)) != 0);
         }
 
@@ -671,11 +663,11 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             int[] grid = regionGrid;
             int mask = towersMask;
             if (grid == null || mask < 0 || mask == 0x7FFF) {
-                fogTowersMask = mask;
+                fogBuiltForMask = mask;
                 return;
             }
-            if (fogTowersMask == mask && fogBitmap != null && !fogBitmap.isRecycled()) return;
-            fogTowersMask = mask;
+            if (fogBuiltForMask == mask && fogBitmap != null && !fogBitmap.isRecycled()) return;
+            fogBuiltForMask = mask;
             if (fogBitmap == null || fogBitmap.isRecycled()) {
                 fogBitmap = Bitmap.createBitmap(REGION_DIM, REGION_DIM, Bitmap.Config.ARGB_8888);
             }
@@ -706,7 +698,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                         int n = grid[(z + 1) * REGION_DIM + x];
                         if (n >= 0 && n < 15 && ((mask & (1 << n)) != 0)) edge = true;
                     }
-                    px[row + x] = edge ? 0xD80C3E58 : 0xEC060D15;
+                    px[row + x] = edge ? 0xDD146482 : 0xEA060D15;
                 }
             }
             fogBitmap.setPixels(px, 0, REGION_DIM, 0, 0, REGION_DIM, REGION_DIM);
@@ -719,8 +711,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private float pixelsPerMeter() {
             float w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return 0f;
-            float base = Math.min(w / (WORLD_HALF_W * 2f), h / (WORLD_HALF_H * 2f));
-            return base * zoom;
+            return Math.min(w / (WORLD_HALF * 2f), h / (WORLD_HALF * 2f)) * zoom;
         }
 
         @Override
@@ -734,20 +725,17 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             float cx = w * 0.5f;
             float cy = h * 0.5f;
 
-            // Hyrule world bounds box [-5000, 5000]
-            float bx0 = cx + (-WORLD_HALF_W - camX) * scale;
-            float bx1 = cx + (WORLD_HALF_W - camX) * scale;
-            float bz0 = cy + (-WORLD_HALF_H - camZ) * scale;
-            float bz1 = cy + (WORLD_HALF_H - camZ) * scale;
+            float bx0 = cx + (-WORLD_HALF - camX) * scale;
+            float bx1 = cx + (WORLD_HALF - camX) * scale;
+            float bz0 = cy + (-WORLD_HALF - camZ) * scale;
+            float bz1 = cy + (WORLD_HALF - camZ) * scale;
 
-            // 1) In-game Sheikah Slate topographic terrain layer (MapTex1_A-0 .. J-9)
-            c.save();
-            c.clipRect(0f, 0f, w, h);
+            // 1) Sheikah topographic terrain tiles (visible where region is lit; fail-closed veil otherwise)
             float tileWorld = 1000f;
-            int c0 = Math.max(0, (int) Math.floor((-cx / scale + camX + WORLD_HALF_W) / tileWorld));
-            int c1 = Math.min(GRID_N - 1, (int) Math.floor((cx / scale + camX + WORLD_HALF_W) / tileWorld));
-            int r0 = Math.max(0, (int) Math.floor((-cy / scale + camZ + WORLD_HALF_H) / tileWorld));
-            int r1 = Math.min(GRID_N - 1, (int) Math.floor((cy / scale + camZ + WORLD_HALF_H) / tileWorld));
+            int c0 = Math.max(0, (int) Math.floor((-cx / scale + camX + WORLD_HALF) / tileWorld));
+            int c1 = Math.min(GRID_N - 1, (int) Math.floor((cx / scale + camX + WORLD_HALF) / tileWorld));
+            int r0 = Math.max(0, (int) Math.floor((-cy / scale + camZ + WORLD_HALF) / tileWorld));
+            int r1 = Math.min(GRID_N - 1, (int) Math.floor((cy / scale + camZ + WORLD_HALF) / tileWorld));
             boolean wantHi = zoom >= 1.65f;
             for (int r = r0; r <= r1; r++) {
                 for (int col = c0; col <= c1; col++) {
@@ -757,320 +745,200 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                         if (wantHi) requestHiTile(col, r);
                     }
                     if (tile != null && !tile.isRecycled()) {
-                        float tx0 = cx + (-WORLD_HALF_W + col * tileWorld - camX) * scale;
-                        float tz0 = cy + (-WORLD_HALF_H + r * tileWorld - camZ) * scale;
-                        float tx1 = cx + (-WORLD_HALF_W + (col + 1) * tileWorld - camX) * scale;
-                        float tz1 = cy + (-WORLD_HALF_H + (r + 1) * tileWorld - camZ) * scale;
+                        float tx0 = cx + (-WORLD_HALF + col * tileWorld - camX) * scale;
+                        float tz0 = cy + (-WORLD_HALF + r * tileWorld - camZ) * scale;
+                        float tx1 = cx + (-WORLD_HALF + (col + 1) * tileWorld - camX) * scale;
+                        float tz1 = cy + (-WORLD_HALF + (r + 1) * tileWorld - camZ) * scale;
                         srcRect.set(0, 0, tile.getWidth(), tile.getHeight());
                         dstRect.set(tx0, tz0, tx1, tz1);
                         c.drawBitmap(tile, srcRect, dstRect, tilePaint);
                     }
                 }
             }
-            c.drawRect(bx0, bz0, bx1, bz1, tileScrimPaint);
-            if (towersMask >= 0 && towersMask != 0x7FFF && fogBitmap != null && !fogBitmap.isRecycled()) {
-                srcRect.set(0, 0, REGION_DIM, REGION_DIM);
-                dstRect.set(bx0, bz0, bx1, bz1);
-                c.drawBitmap(fogBitmap, srcRect, dstRect, fogPaint);
-            }
-            c.restore();
 
-            // 2) Subtle Sheikah blueprint grid lines & region border
-            for (int m = -5000; m <= 5000; m += 1000) {
-                float sx = cx + (m - camX) * scale;
-                if (sx >= 0 && sx <= w) c.drawLine(sx, Math.max(0, bz0), sx, Math.min(h, bz1), m == 0 ? majorGridPaint : gridPaint);
-                float sz = cy + (m - camZ) * scale;
-                if (sz >= 0 && sz <= h) c.drawLine(Math.max(0, bx0), sz, Math.min(w, bx1), sz, m == 0 ? majorGridPaint : gridPaint);
-            }
-            c.drawRect(bx0, bz0, bx1, bz1, borderPaint);
-
-            // 3) Sheikah Towers, Towns & Castle
-            boolean showAllLabels = zoom >= 1.25f;
-            for (Landmark lm : LANDMARKS) {
-                float sx = cx + (lm.x - camX) * scale;
-                float sy = cy + (lm.z - camZ) * scale;
-                if (sx < -60 || sx > w + 60 || sy < -40 || sy > h + 40) continue;
-                boolean lit = isRegionLit(lm.x, lm.z);
-                if (lm.kind == 1) {
-                    float d = 8.5f, g = 13f;
-                    if (lit) {
-                        towerPath.reset();
-                        towerPath.moveTo(sx, sy - g);
-                        towerPath.lineTo(sx + g, sy);
-                        towerPath.lineTo(sx, sy + g);
-                        towerPath.lineTo(sx - g, sy);
-                        towerPath.close();
-                        c.drawPath(towerPath, towerGlowPaint);
-                        towerPath.reset();
-                        towerPath.moveTo(sx, sy - d);
-                        towerPath.lineTo(sx + d, sy);
-                        towerPath.lineTo(sx, sy + d);
-                        towerPath.lineTo(sx - d, sy);
-                        towerPath.close();
-                        c.drawPath(towerPath, towerPaint);
-                    } else {
-                        towerPath.reset();
-                        towerPath.moveTo(sx, sy - d);
-                        towerPath.lineTo(sx + d, sy);
-                        towerPath.lineTo(sx, sy + d);
-                        towerPath.lineTo(sx - d, sy);
-                        towerPath.close();
-                        c.drawPath(towerPath, towerLockedPaint);
-                    }
-                    if (showAllLabels && (lit || zoom >= 2.2f)) {
-                        c.drawText(lm.name, sx + 1f, sy + 27f, labelShadowPaint);
-                        c.drawText(lm.name, sx, sy + 26f, labelPaint);
-                    }
-                } else if (lm.kind == 2) {
-                    c.drawCircle(sx, sy, 9f, castlePaint);
-                    c.drawCircle(sx, sy, 3.5f, playerPaint);
-                    c.drawText(lm.name, sx + 1f, sy + 27f, labelShadowPaint);
-                    c.drawText(lm.name, sx, sy + 26f, labelPaint);
-                } else if (lit) {
-                    c.drawCircle(sx, sy, 6f, townPaint);
-                    c.drawText(lm.name, sx + 1f, sy + 27f, labelShadowPaint);
-                    c.drawText(lm.name, sx, sy + 26f, labelPaint);
+            if (towersMask != 0x7FFF) {
+                if (regionGrid != null && towersMask >= 0 && fogBitmap != null && !fogBitmap.isRecycled()) {
+                    srcRect.set(0, 0, REGION_DIM, REGION_DIM);
+                    dstRect.set(bx0, bz0, bx1, bz1);
+                    c.drawBitmap(fogBitmap, srcRect, dstRect, fogPaint);
+                } else {
+                    // Fail closed if towersMask or MapTower.beco is unavailable yet so unmapped areas never flash bright
+                    c.drawRect(bx0, bz0, bx1, bz1, veilPaint);
                 }
             }
 
-            // 4) Hero's Path breadcrumb trail
+            // 2) Sheikah grid & map boundary
+            for (int m = -5000; m <= 5000; m += 1000) {
+                float sx = cx + (m - camX) * scale;
+                if (sx >= 0 && sx <= w) c.drawLine(sx, Math.max(0f, bz0), sx, Math.min(h, bz1), gridPaint);
+                float sz = cy + (m - camZ) * scale;
+                if (sz >= 0 && sz <= h) c.drawLine(Math.max(0f, bx0), sz, Math.min(w, bx1), sz, gridPaint);
+            }
+            c.drawRect(bx0, bz0, bx1, bz1, borderPaint);
+
+            // 3) Landmarks & Towers
+            for (Landmark lm : LANDMARKS) {
+                float lx = cx + (lm.x - camX) * scale;
+                float lz = cy + (lm.z - camZ) * scale;
+                if (lx < -80 || lx > w + 80 || lz < -80 || lz > h + 80) continue;
+                boolean lit = isRegionLit(lm.x, lm.z);
+                if (lm.kind == 1) {
+                    if (lit) {
+                        c.drawCircle(lx, lz, 9.5f, towerGlowPaint);
+                        drawDiamond(c, lx, lz, 5.5f, towerPaint);
+                    } else {
+                        drawDiamond(c, lx, lz, 5.5f, towerLockedPaint);
+                    }
+                } else if (lm.kind == 2) {
+                    c.drawCircle(lx, lz, 8f, castlePaint);
+                    c.drawCircle(lx, lz, 3f, castlePaint);
+                } else if (lit && zoom >= 1.15f) {
+                    c.drawCircle(lx, lz, 4.5f, townPaint);
+                }
+                if ((zoom >= 1.45f && lit) || lm.kind == 1 || lm.kind == 2) {
+                    c.drawText(lm.name, lx + 1f, lz - 13f, labelShadowPaint);
+                    c.drawText(lm.name, lx, lz - 14f, labelPaint);
+                }
+            }
+
+            if (!inGame || !worldReady) {
+                c.drawText(inGame ? "Syncing Sheikah Slate telemetry..." : "Launch BOTW to activate Sheikah Map",
+                        cx, h * 0.5f, statusPaint);
+                return;
+            }
+
+            if (!"MainField".equals(mapName) && !mapName.isEmpty()) {
+                c.drawText("Interior / Dungeon: " + mapName, cx, h - 22f, statusPaint);
+                return;
+            }
+
+            // 4) Breadcrumb trail
             if (trailCount >= 2) {
                 trailPath.reset();
                 int start = (trailHead - trailCount + TRAIL_CAP) % TRAIL_CAP;
                 for (int i = 0; i < trailCount; i++) {
                     int idx = (start + i) % TRAIL_CAP;
                     float sx = cx + (trailX[idx] - camX) * scale;
-                    float sy = cy + (trailZ[idx] - camZ) * scale;
-                    if (i == 0) trailPath.moveTo(sx, sy);
-                    else trailPath.lineTo(sx, sy);
+                    float sz = cy + (trailZ[idx] - camZ) * scale;
+                    if (i == 0) trailPath.moveTo(sx, sz);
+                    else trailPath.lineTo(sx, sz);
                 }
                 c.drawPath(trailPath, trailPaint);
             }
 
-            // 5) Link arrow & Sheikah FOV cone
-            boolean onMainField = worldReady && ("MainField".equals(mapName) || mapName.isEmpty());
-            if (onMainField) {
-                float px = cx + (playerX - camX) * scale;
-                float py = cy + (playerZ - camZ) * scale;
-                c.drawCircle(px, py, 24f, playerGlow);
-                if (hasHeading) {
-                    float coneR = 46f;
-                    coneRect.set(px - coneR, py - coneR, px + coneR, py + coneR);
-                    c.drawArc(coneRect, headingDeg - 90f - 26f, 52f, true, conePaint);
-                }
-
-                c.save();
-                c.translate(px, py);
-                if (hasHeading) c.rotate(headingDeg);
-                playerPath.reset();
-                playerPath.moveTo(0f, -15f);
-                playerPath.lineTo(10.5f, 11f);
-                playerPath.lineTo(0f, 5f);
-                playerPath.lineTo(-10.5f, 11f);
-                playerPath.close();
-                c.drawPath(playerPath, playerOutlinePaint);
-                c.drawPath(playerPath, playerPaint);
-                c.restore();
-            } else {
-                String msg = !inGame ? "Launch BOTW to stream live Hyrule position"
-                        : !worldReady ? "Loading world telemetry..."
-                        : ("Interior / Dungeon: " + mapName);
-                c.drawText(msg, cx + 1f, cy + 1f, labelShadowPaint);
-                c.drawText(msg, cx, cy, statusPaint);
+            // 5) Player arrow + heading cone
+            float px = cx + (playerX - camX) * scale;
+            float pz = cy + (playerZ - camZ) * scale;
+            c.drawCircle(px, pz, 20f, playerGlowPaint);
+            if (hasHeading) {
+                float rCone = 52f;
+                coneRect.set(px - rCone, pz - rCone, px + rCone, pz + rCone);
+                c.drawArc(coneRect, headingDeg - 90f - 28f, 56f, true, conePaint);
             }
+            c.save();
+            c.translate(px, pz);
+            if (hasHeading) c.rotate(headingDeg);
+            playerPath.reset();
+            playerPath.moveTo(0f, -15f);
+            playerPath.lineTo(10.5f, 11f);
+            playerPath.lineTo(0f, 5f);
+            playerPath.lineTo(-10.5f, 11f);
+            playerPath.close();
+            c.drawPath(playerPath, playerOutlinePaint);
+            c.drawPath(playerPath, playerPaint);
+            c.restore();
+        }
 
-            // 6) Sheikah Slate corner brackets
-            float pad = 8f, len = 20f;
-            c.drawLine(pad, pad, pad + len, pad, slateCornerPaint);
-            c.drawLine(pad, pad, pad, pad + len, slateCornerPaint);
-            c.drawLine(w - pad - len, pad, w - pad, pad, slateCornerPaint);
-            c.drawLine(w - pad, pad, w - pad, pad + len, slateCornerPaint);
-            c.drawLine(pad, h - pad, pad + len, h - pad, slateCornerPaint);
-            c.drawLine(pad, h - pad - len, pad, h - pad, slateCornerPaint);
-            c.drawLine(w - pad - len, h - pad, w - pad, h - pad, slateCornerPaint);
-            c.drawLine(w - pad, h - pad - len, w - pad, h - pad, slateCornerPaint);
+        private void drawDiamond(Canvas c, float cx, float cy, float r, Paint p) {
+            towerPath.reset();
+            towerPath.moveTo(cx, cy - r);
+            towerPath.lineTo(cx + r, cy);
+            towerPath.lineTo(cx, cy + r);
+            towerPath.lineTo(cx - r, cy);
+            towerPath.close();
+            c.drawPath(towerPath, p);
         }
     }
 
-    /** Rolling sparkline history of FPS and GPU frame time (250 ms sample buckets). */
-    private static final class FrameHistoryView extends View {
-        private static final int CAP = 64;
-        private final float[] fpsHist = new float[CAP];
-        private final float[] gpuHist = new float[CAP];
-        private int head = 0;
-        private int count = 0;
-        private float targetFps = 30f;
+    private static final class InvItem {
+        final int slot, type, use, value;
+        final boolean equipped;
+        final String actor, name;
 
-        private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint targetLine = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint fpsLine = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint gpuLine = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path fpsPath = new Path();
-        private final Path gpuPath = new Path();
-
-        FrameHistoryView(Context ctx) {
-            super(ctx);
-            setLayerType(View.LAYER_TYPE_SOFTWARE, null);
-            bg.setColor(0xFF111418);
-            grid.setColor(0x283A3F4A);
-            grid.setStrokeWidth(1f);
-
-            targetLine.setColor(0x665CE08C);
-            targetLine.setStrokeWidth(2f);
-            targetLine.setPathEffect(new DashPathEffect(new float[]{8f, 6f}, 0f));
-
-            fpsLine.setStyle(Paint.Style.STROKE);
-            fpsLine.setStrokeWidth(3.2f);
-            fpsLine.setColor(CYAN);
-            fpsLine.setStrokeCap(Paint.Cap.ROUND);
-            fpsLine.setStrokeJoin(Paint.Join.ROUND);
-
-            gpuLine.setStyle(Paint.Style.STROKE);
-            gpuLine.setStrokeWidth(2.4f);
-            gpuLine.setColor(GOLD);
-            gpuLine.setStrokeCap(Paint.Cap.ROUND);
-            gpuLine.setStrokeJoin(Paint.Join.ROUND);
-
-            textPaint.setColor(TEXT_MUTED);
-            textPaint.setTextSize(20f);
-        }
-
-        void pushSample(float fps, float gpuMs, float targetFps) {
-            fpsHist[head] = Math.max(0f, Math.min(70f, fps));
-            gpuHist[head] = Math.max(0f, Math.min(50f, gpuMs));
-            head = (head + 1) % CAP;
-            if (count < CAP) count++;
-            this.targetFps = targetFps > 0f ? targetFps : 30f;
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas c) {
-            float w = getWidth(), h = getHeight();
-            if (w <= 0 || h <= 0) return;
-            c.drawRect(0, 0, w, h, bg);
-
-            float topPad = 30f, botPad = 14f, plotH = Math.max(20f, h - topPad - botPad);
-            float maxFps = 65f;
-            float maxMs = 45f;
-
-            for (int f = 15; f <= 60; f += 15) {
-                float y = topPad + plotH * (1f - f / maxFps);
-                c.drawLine(0, y, w, y, grid);
-            }
-
-            float ty = topPad + plotH * (1f - Math.min(maxFps, targetFps) / maxFps);
-            c.drawLine(0, ty, w, ty, targetLine);
-
-            if (count >= 2) {
-                fpsPath.reset();
-                gpuPath.reset();
-                int start = (head - count + CAP) % CAP;
-                float dx = w / (float) (CAP - 1);
-                int offset = CAP - count;
-                for (int i = 0; i < count; i++) {
-                    int idx = (start + i) % CAP;
-                    float x = (offset + i) * dx;
-                    float yFps = topPad + plotH * (1f - fpsHist[idx] / maxFps);
-                    float yGpu = topPad + plotH * (1f - gpuHist[idx] / maxMs);
-                    if (i == 0) {
-                        fpsPath.moveTo(x, yFps);
-                        gpuPath.moveTo(x, yGpu);
-                    } else {
-                        fpsPath.lineTo(x, yFps);
-                        gpuPath.lineTo(x, yGpu);
-                    }
-                }
-                c.drawPath(gpuPath, gpuLine);
-                c.drawPath(fpsPath, fpsLine);
-            }
-
-            int lastIdx = (head - 1 + CAP) % CAP;
-            float curFps = count > 0 ? fpsHist[lastIdx] : 0f;
-            float curGpu = count > 0 ? gpuHist[lastIdx] : 0f;
-            c.drawText(String.format(Locale.ROOT, "FPS %.1f (cyan)  ·  Target %.0f  ·  GPU %.1f ms (gold)",
-                    curFps, targetFps, curGpu), 14f, 22f, textPaint);
+        InvItem(int slot, int type, int use, int value, boolean equipped, String actor, String name) {
+            this.slot = slot;
+            this.type = type;
+            this.use = use;
+            this.value = value;
+            this.equipped = equipped;
+            this.actor = actor;
+            this.name = (name != null && !name.isEmpty()) ? name : actor;
         }
     }
 
-    private final class CompanionPresentation extends Presentation {
-        private static final String PREFS_NAME = "thor_companion";
+    /** Secondary-display Sheikah Slate dashboard cleanly structured around Map / Inventory / Status. */
+    private static final class SlatePresentation extends Presentation {
+        private static final String PREFS = "botwrecomp_thor_slate_v2";
         private static final String KEY_TAB = "active_tab";
-        private static final String KEY_MAP_FULL = "map_fullscreen";
+        private static final String KEY_FULLSCREEN = "map_fullscreen";
+        private static final String[] INV_CATS = {"Weapons", "Bows", "Shields", "Armor", "Materials", "Food", "Key / Runes"};
 
-        private SharedPreferences prefs;
-        private int activeTab = 0; // 0 Slate, 1 Map Only, 2 Inventory, 3 Perf & Controls
-        private boolean mapFullscreen = false;
+        private final Handler ui = new Handler(Looper.getMainLooper());
+        private final ExecutorService invStateExec = Executors.newSingleThreadExecutor();
+        private final ExecutorService invIconExec = Executors.newFixedThreadPool(2);
+        private final LruCache<String, Bitmap> invIconCache = new LruCache<>(128);
+        private final Set<String> invIconPending = Collections.synchronizedSet(new HashSet<>());
+        private final Set<String> invIconFailed = Collections.synchronizedSet(new HashSet<>());
+        private final SharedPreferences prefs;
+        private final Runnable onDisableDual;
 
-        private LinearLayout rootLayout, topBar, tabRow;
-        private TextView topStatsBadge, topBatteryBadge, mapHudBadge;
-        private Button tabSlateBtn, tabMapBtn, tabInvBtn, tabPerfBtn, headerMenuBtn;
-        private LinearLayout pageSlate, slateRightCol, pageInv, pagePerf;
-        private FrameLayout mapCard;
+        private int activeTab;
+        private boolean mapFullscreen;
+        private boolean presStopped;
 
-        // Tab 0 & Tab 1 shared map + Tab 0 side column
-        private HyruleMapView mapView;
-        private Button btnFollow, btnZoomIn, btnZoomOut, btnMapFullscreen;
-        private CompassView compass;
-        private TextView worldText, runeText, gearText, quickStatusText;
-        private Button qBtn30, qBtn40, qBtn60, qBtnHud, slateUseRuneBtn;
+        private LinearLayout rootLayout, topBar;
+        private TextView headerStats, tabMapBtn, tabInvBtn, tabStatusBtn, headerMenuBtn;
+        private FrameLayout pageHost;
 
-        // Tab 2: Inventory
-        private static final String[] INV_CATS = {"Weapons", "Bows", "Shields", "Armor", "Materials", "Food", "Key"};
-        private int activeInvCat = 0;
-        private final Button[] invCatBtns = new Button[INV_CATS.length];
-        private LinearLayout invRuneStrip, invGridHost;
+        // Page 0: Sheikah Map
+        private FrameLayout pageMap;
+        private SheikahMapView mapView;
+        private TextView mapOverlayHud, mapBtnFollow, mapBtnFull;
+
+        // Page 1: Inventory
+        private LinearLayout pageInv, invRuneStrip, invGridHost;
         private ScrollView invScroll;
+        private final TextView[] invCatBtns = new TextView[INV_CATS.length];
         private TextView invStatusText, invDetailName, invDetailMeta;
         private Button invActionBtn;
+        private int activeInvCat = 0;
+        private int invActiveRune = -1;
+        private int invRunesOwned = 0xFF;
+        private final List<InvItem> invItems = new ArrayList<>();
         private String lastInvJson = "";
+        private volatile boolean invInFlight;
         private int selectedInvSlot = -1;
         private String selectedInvActor = "";
         private InvItem currentDetailItem;
         private String invActionNote = "";
-        private long invActionNoteUntilMs = 0L;
-        private int invPollTick = 0;
-        private final List<InvItem> invItems = new ArrayList<>();
-        private int invActiveRune = -1;
-        private int invRunesOwned = 0xFF;
-        private final ExecutorService invStateExec = Executors.newSingleThreadExecutor();
-        private final ExecutorService invIconExec = Executors.newFixedThreadPool(2);
-        private final LruCache<String, Bitmap> invIconCache = new LruCache<>(160);
-        private final Set<String> invIconPending = Collections.synchronizedSet(new HashSet<>());
-        private final Set<String> invIconFailed = Collections.synchronizedSet(new HashSet<>());
-        private volatile boolean invInFlight = false;
-        private volatile boolean presStopped = false;
+        private long invActionNoteUntilMs;
+        private int invPollTick;
 
-        private static final class InvItem {
-            final int slot, type, use, value;
-            final boolean equipped;
-            final String actor, name;
-
-            InvItem(int slot, int type, int use, int value, boolean equipped, String actor, String name) {
-                this.slot = slot;
-                this.type = type;
-                this.use = use;
-                this.value = value;
-                this.equipped = equipped;
-                this.actor = actor;
-                this.name = name;
-            }
-        }
-
-        // Tab 3: System & Camera
-        private FrameHistoryView frameHist;
-        private TextView perfDetailText, driverText;
-        private Button pBtnAuto, pBtn20, pBtn30, pBtn40, pBtn60;
-        private Button pBtnHud, pBtnShadows, pBtnThermal, pBtnMenu;
+        // Page 2: Status & Quick Controls
+        private ScrollView pageStatus;
+        private CompassView compass;
+        private TextView statusWorldText, statusGearText, statusRuneText, statusPerfText, statusDriverText;
+        private Button sBtnUseRune, sBtnSavePause, sBtn30, sBtn40, sBtn60, sBtnHud, sBtnShadows, sBtnThermal, sBtnMenu;
         private Button cBtn100, cBtn150, cBtn200, cBtn300, cBtnCurve;
-        private int curCamCurve = 0;
-
         private boolean curShowFps = true, curShadows = true, curThermalCap = true;
+        private int curCamCurve;
 
-        CompanionPresentation(Context ctx, Display display) {
-            super(ctx, display);
+        SlatePresentation(Context outerContext, Display display, Runnable onDisableDual) {
+            super(outerContext, display);
+            this.onDisableDual = onDisableDual;
+            this.prefs = outerContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            this.activeTab = Math.max(0, Math.min(2, prefs.getInt(KEY_TAB, 0)));
+            this.mapFullscreen = prefs.getBoolean(KEY_FULLSCREEN, false);
         }
 
         @Override
@@ -1078,200 +946,115 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             super.onCreate(savedInstanceState);
             Window w = getWindow();
             if (w != null) {
-                w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
-                           WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
+                w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             }
-
-            prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            int savedTab = prefs.getInt(KEY_TAB, 0);
-            mapFullscreen = prefs.getBoolean(KEY_MAP_FULL, false);
 
             rootLayout = new LinearLayout(getContext());
             rootLayout.setOrientation(LinearLayout.VERTICAL);
             rootLayout.setBackgroundColor(BG_ROOT);
-            rootLayout.setPadding(20, 16, 20, 16);
+            rootLayout.setPadding(18, 12, 18, 12);
 
-            // Top persistent Sheikah header bar
-            topBar = new LinearLayout(getContext());
-            topBar.setOrientation(LinearLayout.HORIZONTAL);
-            topBar.setGravity(Gravity.CENTER_VERTICAL);
+            topBar = buildTopBar();
+            rootLayout.addView(topBar, lpMargin(0, 0, 0, 10));
 
-            TextView title = new TextView(getContext());
-            title.setText("◆ SHEIKAH SLATE");
-            title.setTextColor(GOLD);
-            title.setTextSize(14f);
-            title.setTypeface(Typeface.DEFAULT_BOLD);
-            topBar.addView(title, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            topStatsBadge = makeCardText(13f, TEXT_PRIMARY);
-            topStatsBadge.setTypeface(Typeface.DEFAULT_BOLD);
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            slp.setMarginStart(16);
-            topBar.addView(topStatsBadge, slp);
-
-            topBatteryBadge = makeCardText(12f, TEXT_MUTED);
-            topBatteryBadge.setGravity(Gravity.END);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.setMarginEnd(12);
-            topBar.addView(topBatteryBadge, blp);
-
-            headerMenuBtn = makeBtn("Menu", () -> safeAction(5, 0));
-            headerMenuBtn.setPadding(18, 7, 18, 7);
-            topBar.addView(headerMenuBtn, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            rootLayout.addView(topBar, lpMargin(0, 0, 0, 8));
-
-            // Tab switcher row (BOTW pause-menu horizontal underline tabs)
-            tabRow = new LinearLayout(getContext());
-            tabRow.setOrientation(LinearLayout.HORIZONTAL);
-            tabRow.setBackgroundColor(BG_CARD);
-            tabSlateBtn = makeBtn("Slate", () -> switchTab(0));
-            tabMapBtn = makeBtn("Map Only", () -> switchTab(1));
-            tabInvBtn = makeBtn("Inventory", () -> switchTab(2));
-            tabPerfBtn = makeBtn("System", () -> switchTab(3));
-            addWeighted(tabRow, tabSlateBtn, tabMapBtn, tabInvBtn, tabPerfBtn);
-            rootLayout.addView(tabRow, lpMargin(0, 0, 0, 10));
-
-            // Content host
-            FrameLayout pages = new FrameLayout(getContext());
-            pageSlate = buildSlatePage();
+            pageHost = new FrameLayout(getContext());
+            pageMap = buildMapPage();
             pageInv = buildInventoryPage();
-            pagePerf = buildPerfPage();
-            pages.addView(pageSlate, matchParent());
-            pages.addView(pageInv, matchParent());
-            pages.addView(pagePerf, matchParent());
-            rootLayout.addView(pages, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            pageStatus = buildStatusPage();
+            pageHost.addView(pageMap, matchParent());
+            pageHost.addView(pageInv, matchParent());
+            pageHost.addView(pageStatus, matchParent());
+            rootLayout.addView(pageHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
             setContentView(rootLayout);
-            switchTab(savedTab >= 0 && savedTab <= 3 ? savedTab : 0);
+            switchTab(activeTab);
             refresh();
         }
 
         @Override
         protected void onStop() {
             presStopped = true;
+            ui.removeCallbacksAndMessages(null);
+            if (mapView != null) mapView.destroy();
             invStateExec.shutdownNow();
             invIconExec.shutdownNow();
             invIconCache.evictAll();
-            if (mapView != null) mapView.destroy();
             super.onStop();
         }
 
-        private LinearLayout buildSlatePage() {
-            LinearLayout page = new LinearLayout(getContext());
-            page.setOrientation(LinearLayout.HORIZONTAL);
-            page.setWeightSum(1f);
+        private LinearLayout buildTopBar() {
+            LinearLayout bar = new LinearLayout(getContext());
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            bar.setGravity(Gravity.CENTER_VERTICAL);
+            bar.setPadding(12, 8, 12, 8);
+            styleBox(bar, BG_CARD, CYAN_DIM, 8f);
 
-            // Left (or full screen in Map Only tab): Interactive Hyrule Radar Map with overlay controls
-            mapCard = new FrameLayout(getContext());
-            styleBox(mapCard, BG_CARD, CYAN_DIM, 6f);
-            mapCard.setPadding(8, 8, 8, 8);
+            TextView title = makeText(14f, GOLD);
+            title.setText("SHEIKAH SLATE");
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            bar.addView(title, lpMargin(0, 0, 14, 0));
 
-            mapView = new HyruleMapView(getContext());
-            mapView.setOnModeChanged(() -> ui.post(this::updateMapFollowButton));
-            mapCard.addView(mapView, matchParent());
+            tabMapBtn = makeTabPill("Map", () -> switchTab(0));
+            tabInvBtn = makeTabPill("Inventory", () -> switchTab(1));
+            tabStatusBtn = makeTabPill("Status", () -> switchTab(2));
+            bar.addView(tabMapBtn, lpMargin(0, 0, 6, 0));
+            bar.addView(tabInvBtn, lpMargin(0, 0, 6, 0));
+            bar.addView(tabStatusBtn, lpMargin(0, 0, 12, 0));
 
-            mapHudBadge = makeCardText(12f, TEXT_PRIMARY);
-            mapHudBadge.setPadding(12, 7, 12, 7);
-            styleBox(mapHudBadge, 0xCC111418, CYAN_DIM, 4f);
-            FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+            headerStats = makeText(12f, TEXT_MUTED);
+            headerStats.setSingleLine(true);
+            headerStats.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            bar.addView(headerStats, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            headerMenuBtn = makeBtn("App Menu", () -> safeAction(QA_APP_MENU, 1));
+            headerMenuBtn.setPadding(14, 6, 14, 6);
+            bar.addView(headerMenuBtn, lpMargin(10, 0, 0, 0));
+            return bar;
+        }
+
+        private FrameLayout buildMapPage() {
+            FrameLayout wrap = new FrameLayout(getContext());
+            styleBox(wrap, 0xFF071019, CYAN_DIM, 8f);
+            wrap.setPadding(4, 4, 4, 4);
+
+            mapView = new SheikahMapView(getContext());
+            mapView.setOnModeChanged(this::updateMapFollowButton);
+            wrap.addView(mapView, matchParent());
+
+            mapOverlayHud = makeText(12f, TEXT_PRIMARY);
+            mapOverlayHud.setPadding(12, 7, 12, 7);
+            styleBox(mapOverlayHud, 0xCC0A111A, CYAN_DIM, 6f);
+            FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.TOP | Gravity.START);
-            hlp.setMargins(10, 10, 10, 10);
-            mapCard.addView(mapHudBadge, hlp);
+            hudLp.setMargins(12, 12, 12, 12);
+            wrap.addView(mapOverlayHud, hudLp);
 
-            btnMapFullscreen = makeBtn("Hide Bar", () -> {
-                mapFullscreen = !mapFullscreen;
-                if (prefs != null) prefs.edit().putBoolean(KEY_MAP_FULL, mapFullscreen).apply();
-                applyMapLayout();
-            });
-            FrameLayout.LayoutParams fblp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM | Gravity.START);
-            fblp.setMargins(10, 10, 10, 10);
-            mapCard.addView(btnMapFullscreen, fblp);
-
-            LinearLayout mapBtns = new LinearLayout(getContext());
-            mapBtns.setOrientation(LinearLayout.HORIZONTAL);
-            mapBtns.setGravity(Gravity.END);
-            btnFollow = makeBtn("Follow", () -> {
-                mapView.recenter();
-                updateMapFollowButton();
-            });
-            btnZoomOut = makeBtn("−", () -> mapView.adjustZoom(0.75f));
-            btnZoomIn = makeBtn("+", () -> mapView.adjustZoom(1.33f));
-            mapBtns.addView(btnZoomOut, compactBtnLp(0));
-            mapBtns.addView(btnZoomIn, compactBtnLp(8));
-            mapBtns.addView(btnFollow, compactBtnLp(8));
-
-            FrameLayout.LayoutParams mblp = new FrameLayout.LayoutParams(
+            LinearLayout ctrl = new LinearLayout(getContext());
+            ctrl.setOrientation(LinearLayout.HORIZONTAL);
+            ctrl.setGravity(Gravity.CENTER_VERTICAL);
+            Button zoomOut = makeBtn("−", () -> mapView.adjustZoom(0.75f));
+            Button zoomIn = makeBtn("+", () -> mapView.adjustZoom(1.33f));
+            TextView follow = makeMapActionPill("Follow", () -> mapView.recenter());
+            TextView full = makeMapActionPill("Full", this::toggleMapFullscreen);
+            mapBtnFollow = follow;
+            mapBtnFull = full;
+            zoomOut.setPadding(16, 7, 16, 7);
+            zoomIn.setPadding(16, 7, 16, 7);
+            ctrl.addView(zoomOut, lpMargin(0, 0, 6, 0));
+            ctrl.addView(zoomIn, lpMargin(0, 0, 6, 0));
+            ctrl.addView(follow, lpMargin(0, 0, 6, 0));
+            ctrl.addView(full);
+            FrameLayout.LayoutParams ctrlLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM | Gravity.END);
-            mblp.setMargins(10, 10, 10, 10);
-            mapCard.addView(mapBtns, mblp);
-
-            LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.56f);
-            leftLp.setMarginEnd(12);
-            page.addView(mapCard, leftLp);
-
-            // Right: Compass + Position + Gear + Quick Controls
-            slateRightCol = new LinearLayout(getContext());
-            LinearLayout right = slateRightCol;
-            right.setOrientation(LinearLayout.VERTICAL);
-
-            LinearLayout compassRow = new LinearLayout(getContext());
-            compassRow.setOrientation(LinearLayout.HORIZONTAL);
-            compassRow.setGravity(Gravity.CENTER_VERTICAL);
-            compass = new CompassView(getContext());
-            compassRow.addView(compass, new LinearLayout.LayoutParams(132, 132));
-            worldText = makeCardText(13f, TEXT_PRIMARY);
-            LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            wlp.setMarginStart(12);
-            compassRow.addView(worldText, wlp);
-            right.addView(wrapViewCard(compassRow), lpMargin(0, 0, 0, 10));
-
-            LinearLayout gearCol = new LinearLayout(getContext());
-            gearCol.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout runeRow = new LinearLayout(getContext());
-            runeRow.setOrientation(LinearLayout.HORIZONTAL);
-            runeRow.setGravity(Gravity.CENTER_VERTICAL);
-            runeText = makeCardText(14f, GOLD);
-            runeText.setTypeface(Typeface.DEFAULT_BOLD);
-            runeText.setSingleLine(true);
-            runeText.setEllipsize(TextUtils.TruncateAt.END);
-            runeRow.addView(runeText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            slateUseRuneBtn = makeBtn("Use (L)", () -> triggerUseItem(USE_ACTIVE_RUNE_L, 0, "Active Rune"));
-            slateUseRuneBtn.setTextSize(11f);
-            slateUseRuneBtn.setPadding(14, 6, 14, 6);
-            LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            srlp.setMarginStart(8);
-            runeRow.addView(slateUseRuneBtn, srlp);
-            gearText = makeCardText(13f, TEXT_MUTED);
-            gearCol.addView(runeRow);
-            gearCol.addView(gearText, lpMargin(0, 6, 0, 0));
-            right.addView(wrapViewCard(gearCol), lpMargin(0, 0, 0, 10));
-
-            LinearLayout quickCard = new LinearLayout(getContext());
-            quickCard.setOrientation(LinearLayout.VERTICAL);
-            quickStatusText = makeCardText(12f, TEXT_MUTED);
-            quickCard.addView(quickStatusText, lpMargin(0, 0, 0, 8));
-            LinearLayout qRow = new LinearLayout(getContext());
-            qRow.setOrientation(LinearLayout.HORIZONTAL);
-            qBtn30 = makeBtn("30", () -> safeAction(1, 1));
-            qBtn40 = makeBtn("40", () -> safeAction(1, 4));
-            qBtn60 = makeBtn("60", () -> safeAction(1, 2));
-            qBtnHud = makeBtn("HUD", () -> safeAction(2, curShowFps ? 0 : 1));
-            addWeighted(qRow, qBtn30, qBtn40, qBtn60, qBtnHud);
-            quickCard.addView(qRow);
-            right.addView(wrapViewCard(quickCard));
-
-            LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.44f);
-            page.addView(right, rightLp);
-            return page;
+            ctrlLp.setMargins(12, 12, 12, 12);
+            wrap.addView(ctrl, ctrlLp);
+            updateMapFollowButton();
+            return wrap;
         }
 
         private LinearLayout buildInventoryPage() {
@@ -1280,83 +1063,217 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
             LinearLayout catRow = new LinearLayout(getContext());
             catRow.setOrientation(LinearLayout.HORIZONTAL);
-            catRow.setBackgroundColor(BG_CARD);
             for (int i = 0; i < INV_CATS.length; i++) {
-                final int catIdx = i;
-                invCatBtns[i] = makeBtn(INV_CATS[i], () -> selectInvCategory(catIdx));
+                final int idx = i;
+                invCatBtns[i] = makeTabPill(INV_CATS[i], () -> selectInvCategory(idx));
                 invCatBtns[i].setTextSize(12f);
-                invCatBtns[i].setPadding(4, 9, 4, 9);
-                invCatBtns[i].setFocusable(false);
-                invCatBtns[i].setFocusableInTouchMode(false);
+                invCatBtns[i].setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (i > 0) clp.setMarginStart(5);
+                catRow.addView(invCatBtns[i], clp);
             }
-            addWeighted(catRow, invCatBtns);
             page.addView(catRow, lpMargin(0, 0, 0, 8));
 
             invRuneStrip = new LinearLayout(getContext());
             invRuneStrip.setOrientation(LinearLayout.HORIZONTAL);
-            invRuneStrip.setPadding(10, 7, 10, 7);
-            styleBox(invRuneStrip, BG_CARD, CYAN_DIM, 4f);
+            invRuneStrip.setGravity(Gravity.CENTER_VERTICAL);
+            invRuneStrip.setPadding(8, 6, 8, 6);
+            styleBox(invRuneStrip, BG_CARD, CYAN_DIM, 6f);
             invRuneStrip.setVisibility(View.GONE);
             page.addView(invRuneStrip, lpMargin(0, 0, 0, 8));
 
             FrameLayout gridCard = new FrameLayout(getContext());
             styleBox(gridCard, BG_CARD, CYAN_DIM, 6f);
-            gridCard.setPadding(12, 12, 12, 12);
+            gridCard.setPadding(10, 10, 10, 10);
 
             invScroll = new ScrollView(getContext());
             invScroll.setVerticalScrollBarEnabled(true);
             invScroll.setFocusable(false);
             invScroll.setFocusableInTouchMode(false);
-
             invGridHost = new LinearLayout(getContext());
             invGridHost.setOrientation(LinearLayout.VERTICAL);
             invScroll.addView(invGridHost, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             gridCard.addView(invScroll, matchParent());
 
-            invStatusText = makeCardText(14f, TEXT_MUTED);
+            invStatusText = makeText(14f, TEXT_MUTED);
             invStatusText.setGravity(Gravity.CENTER);
             gridCard.addView(invStatusText, matchParent());
+            page.addView(gridCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-            page.addView(gridCard, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            LinearLayout detail = new LinearLayout(getContext());
+            detail.setOrientation(LinearLayout.HORIZONTAL);
+            detail.setGravity(Gravity.CENTER_VERTICAL);
+            detail.setPadding(14, 10, 14, 10);
+            styleBox(detail, BG_CARD, CYAN_DIM, 6f);
 
-            LinearLayout detailBox = new LinearLayout(getContext());
-            detailBox.setOrientation(LinearLayout.HORIZONTAL);
-            detailBox.setGravity(Gravity.CENTER_VERTICAL);
-            detailBox.setPadding(16, 10, 16, 10);
-            styleBox(detailBox, 0xEE14171C, CYAN_DIM, 6f);
-
-            LinearLayout detailTextCol = new LinearLayout(getContext());
-            detailTextCol.setOrientation(LinearLayout.VERTICAL);
-            invDetailName = makeCardText(15f, GOLD);
+            LinearLayout col = new LinearLayout(getContext());
+            col.setOrientation(LinearLayout.VERTICAL);
+            invDetailName = makeText(16f, GOLD);
             invDetailName.setTypeface(Typeface.DEFAULT_BOLD);
             invDetailName.setSingleLine(true);
             invDetailName.setEllipsize(TextUtils.TruncateAt.END);
-            invDetailMeta = makeCardText(12f, TEXT_MUTED);
+            invDetailMeta = makeText(12f, TEXT_MUTED);
             invDetailMeta.setSingleLine(true);
             invDetailMeta.setEllipsize(TextUtils.TruncateAt.END);
-            detailTextCol.addView(invDetailName);
-            detailTextCol.addView(invDetailMeta, lpMargin(0, 3, 0, 0));
-            detailBox.addView(detailTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            col.addView(invDetailName);
+            col.addView(invDetailMeta, lpMargin(0, 2, 0, 0));
+            detail.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             invActionBtn = makeBtn("Equip", () -> {});
-            invActionBtn.setPadding(20, 10, 20, 10);
+            invActionBtn.setPadding(20, 9, 20, 9);
             invActionBtn.setVisibility(View.GONE);
-            LinearLayout.LayoutParams ablp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            ablp.setMarginStart(12);
-            detailBox.addView(invActionBtn, ablp);
-            page.addView(detailBox, lpMargin(0, 10, 0, 0));
+            detail.addView(invActionBtn, lpMargin(12, 0, 0, 0));
+            page.addView(detail, lpMargin(0, 8, 0, 0));
 
             selectInvCategory(0);
             return page;
         }
 
+        private ScrollView buildStatusPage() {
+            ScrollView sv = new ScrollView(getContext());
+            sv.setVerticalScrollBarEnabled(true);
+            sv.setFocusable(false);
+            sv.setFocusableInTouchMode(false);
+
+            LinearLayout page = new LinearLayout(getContext());
+            page.setOrientation(LinearLayout.VERTICAL);
+            sv.addView(page, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout topRow = new LinearLayout(getContext());
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+
+            // Left: Equipped Loadout & Actions
+            LinearLayout gearCard = makeCardBox();
+            TextView gearHdr = makeText(12f, CYAN);
+            gearHdr.setText("EQUIPPED LOADOUT");
+            gearHdr.setTypeface(Typeface.DEFAULT_BOLD);
+            gearCard.addView(gearHdr, lpMargin(0, 0, 0, 6));
+
+            statusGearText = makeText(14f, TEXT_PRIMARY);
+            statusGearText.setLineSpacing(4f, 1f);
+            gearCard.addView(statusGearText, lpMargin(0, 0, 0, 8));
+
+            statusRuneText = makeText(13f, GOLD);
+            statusRuneText.setTypeface(Typeface.DEFAULT_BOLD);
+            gearCard.addView(statusRuneText, lpMargin(0, 0, 0, 8));
+
+            LinearLayout actionRow = new LinearLayout(getContext());
+            actionRow.setOrientation(LinearLayout.HORIZONTAL);
+            sBtnUseRune = makeBtn("Use Rune (L)", () -> triggerUseItem(USE_ACTIVE_RUNE_L, 0, "Active Rune"));
+            sBtnSavePause = makeBtn("Pause / Save (+)", () -> safeAction(QA_GAME_PAUSE, 1));
+            addWeighted(actionRow, sBtnUseRune, sBtnSavePause);
+            gearCard.addView(actionRow);
+
+            // Right: Link Telemetry & Compass
+            LinearLayout locCard = makeCardBox();
+            TextView locHdr = makeText(12f, CYAN);
+            locHdr.setText("LINK & HYRULE TELEMETRY");
+            locHdr.setTypeface(Typeface.DEFAULT_BOLD);
+            locCard.addView(locHdr, lpMargin(0, 0, 0, 6));
+
+            LinearLayout locBody = new LinearLayout(getContext());
+            locBody.setOrientation(LinearLayout.HORIZONTAL);
+            locBody.setGravity(Gravity.CENTER_VERTICAL);
+            statusWorldText = makeText(13f, TEXT_PRIMARY);
+            statusWorldText.setLineSpacing(4f, 1f);
+            compass = new CompassView(getContext());
+            locBody.addView(statusWorldText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            locBody.addView(compass, new LinearLayout.LayoutParams(120, 120));
+            locCard.addView(locBody);
+
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            glp.setMarginEnd(10);
+            topRow.addView(gearCard, glp);
+            topRow.addView(locCard, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+            page.addView(topRow, lpMargin(0, 0, 0, 10));
+
+            // Performance & Visual Quick Controls
+            LinearLayout ctrlCard = makeCardBox();
+            TextView ctrlHdr = makeText(12f, CYAN);
+            ctrlHdr.setText("PERFORMANCE & CAMERA TUNING");
+            ctrlHdr.setTypeface(Typeface.DEFAULT_BOLD);
+            ctrlCard.addView(ctrlHdr, lpMargin(0, 0, 0, 8));
+
+            LinearLayout fpsRow = new LinearLayout(getContext());
+            fpsRow.setOrientation(LinearLayout.HORIZONTAL);
+            sBtn30 = makeBtn("30 FPS", () -> safeAction(QA_FPS_MODE, 1));
+            sBtn40 = makeBtn("40 FPS", () -> safeAction(QA_FPS_MODE, 4));
+            sBtn60 = makeBtn("60 FPS", () -> safeAction(QA_FPS_MODE, 2));
+            sBtnHud = makeBtn("FPS HUD", () -> safeAction(QA_SHOW_FPS, curShowFps ? 0 : 1));
+            sBtnShadows = makeBtn("Shadows", () -> safeAction(QA_SHADOWS, curShadows ? 0 : 1));
+            sBtnThermal = makeBtn("Thermal", () -> safeAction(QA_THERMAL_CAP, curThermalCap ? 0 : 1));
+            sBtnMenu = makeBtn("App Menu", () -> safeAction(QA_APP_MENU, 1));
+            addWeighted(fpsRow, sBtn30, sBtn40, sBtn60, sBtnHud, sBtnShadows, sBtnThermal, sBtnMenu);
+            ctrlCard.addView(fpsRow, lpMargin(0, 0, 0, 8));
+
+            LinearLayout camRow = new LinearLayout(getContext());
+            camRow.setOrientation(LinearLayout.HORIZONTAL);
+            cBtn100 = makeBtn("Cam 100%", () -> safeAction(QA_CAM_SENS, 100));
+            cBtn150 = makeBtn("150%", () -> safeAction(QA_CAM_SENS, 150));
+            cBtn200 = makeBtn("200%", () -> safeAction(QA_CAM_SENS, 200));
+            cBtn300 = makeBtn("300%", () -> safeAction(QA_CAM_SENS, 300));
+            cBtnCurve = makeBtn("Curve: Stock", () -> safeAction(QA_CAM_CURVE, (curCamCurve + 1) % 3));
+            addWeighted(camRow, cBtn100, cBtn150, cBtn200, cBtn300, cBtnCurve);
+            ctrlCard.addView(camRow, lpMargin(0, 0, 0, 10));
+
+            statusPerfText = makeText(13f, TEXT_PRIMARY);
+            statusDriverText = makeText(12f, TEXT_MUTED);
+            ctrlCard.addView(statusPerfText);
+            ctrlCard.addView(statusDriverText, lpMargin(0, 4, 0, 0));
+            page.addView(ctrlCard);
+            return sv;
+        }
+
+        private void switchTab(int idx) {
+            activeTab = idx;
+            if (prefs != null) prefs.edit().putInt(KEY_TAB, idx).apply();
+            pageMap.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
+            pageInv.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
+            pageStatus.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+            styleTabPill(tabMapBtn, idx == 0);
+            styleTabPill(tabInvBtn, idx == 1);
+            styleTabPill(tabStatusBtn, idx == 2);
+            applyMapLayout();
+            if (idx == 0 && mapView != null) mapView.invalidate();
+            if (idx == 1) refreshInventory(true);
+        }
+
+        private void toggleMapFullscreen() {
+            mapFullscreen = !mapFullscreen;
+            if (prefs != null) prefs.edit().putBoolean(KEY_FULLSCREEN, mapFullscreen).apply();
+            applyMapLayout();
+        }
+
+        private void applyMapLayout() {
+            boolean edgeToEdge = (activeTab == 0) && mapFullscreen;
+            topBar.setVisibility(edgeToEdge ? View.GONE : View.VISIBLE);
+            if (edgeToEdge) {
+                rootLayout.setPadding(0, 0, 0, 0);
+                pageMap.setPadding(0, 0, 0, 0);
+                styleBox(pageMap, 0xFF071019, 0x00000000, 0f);
+                setTextIfChanged(mapBtnFull, "Exit Full");
+            } else {
+                rootLayout.setPadding(18, 12, 18, 12);
+                pageMap.setPadding(4, 4, 4, 4);
+                styleBox(pageMap, 0xFF071019, CYAN_DIM, 8f);
+                setTextIfChanged(mapBtnFull, "Full");
+            }
+            styleTabPill(mapBtnFull, edgeToEdge);
+        }
+
+        private void updateMapFollowButton() {
+            if (mapBtnFollow != null && mapView != null) {
+                boolean f = mapView.isFollowPlayer();
+                styleTabPill(mapBtnFollow, f);
+                setTextIfChanged(mapBtnFollow, f ? "Following" : "Recenter");
+            }
+        }
+
         private void selectInvCategory(int catIdx) {
             activeInvCat = catIdx;
             for (int i = 0; i < invCatBtns.length; i++) {
-                stylePauseTab(invCatBtns[i], i == activeInvCat);
+                styleTabPill(invCatBtns[i], i == activeInvCat);
             }
             if (invScroll != null) invScroll.scrollTo(0, 0);
             renderInventoryGrid();
@@ -1378,8 +1295,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private String invBadgeText(InvItem it) {
             if (it.type == 0 || it.type == 1 || it.type == 3) {
                 if (it.value <= 0) return "";
-                int dur = Math.max(1, (it.value + 50) / 100);
-                return String.valueOf(dur);
+                return String.valueOf(Math.max(1, (it.value + 50) / 100));
             }
             if (it.type == 2 || it.type == 7 || it.type == 8 || it.type == 9) {
                 if (it.value <= 1 && it.type != 2) return "";
@@ -1405,9 +1321,9 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
 
         private void refreshInventory(boolean force) {
-            if ((!force && activeTab != 2) || presStopped || invInFlight) return;
+            if ((!force && activeTab != 1) || presStopped || invInFlight) return;
             if (lastInvJson.isEmpty() && invItems.isEmpty() && invStatusText != null) {
-                setTextIfChanged(invStatusText, "Loading inventory...");
+                setTextIfChanged(invStatusText, "Loading Sheikah Pouch...");
                 invStatusText.setVisibility(View.VISIBLE);
             }
             invInFlight = true;
@@ -1415,8 +1331,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 String raw = null;
                 try {
                     if (!presStopped) raw = nativeInventoryState();
-                } catch (Throwable ignored) {
-                }
+                } catch (Throwable ignored) { }
                 final String result = raw;
                 ui.post(() -> {
                     invInFlight = false;
@@ -1451,52 +1366,41 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     }
                 }
                 if (!inGame) {
-                    invStatusText.setText("Launch BOTW to browse Link's inventory");
+                    invStatusText.setText("Launch BOTW to browse inventory");
                 } else if (!ready) {
-                    invStatusText.setText("Load a save file to inspect inventory slots");
+                    invStatusText.setText("Load a save file to inspect inventory");
                 } else {
                     invStatusText.setText("");
                 }
-                updateInvCategoryCounts();
+                for (int c = 0; c < INV_CATS.length; c++) {
+                    int cnt = 0;
+                    for (InvItem it : invItems) if (itemMatchesCategory(it, c)) cnt++;
+                    invCatBtns[c].setText(cnt > 0 ? (INV_CATS[c] + " (" + cnt + ")") : INV_CATS[c]);
+                }
                 renderInventoryGrid();
             } catch (Throwable ignored) { }
-        }
-
-        private void updateInvCategoryCounts() {
-            int[] counts = new int[INV_CATS.length];
-            for (InvItem it : invItems) {
-                for (int c = 0; c < INV_CATS.length; c++) {
-                    if (itemMatchesCategory(it, c)) counts[c]++;
-                }
-            }
-            for (int c = 0; c < INV_CATS.length; c++) {
-                invCatBtns[c].setText(counts[c] > 0 ? (INV_CATS[c] + " (" + counts[c] + ")") : INV_CATS[c]);
-            }
         }
 
         private void renderInventoryGrid() {
             if (invGridHost == null) return;
             invGridHost.removeAllViews();
 
-            // Key Items tab displays owned Sheikah Slate runes across top (tap to select, tap active or Use (L) to activate)
             if (activeInvCat == 6 && invRuneStrip != null) {
                 invRuneStrip.removeAllViews();
                 invRuneStrip.setVisibility(View.VISIBLE);
-                String[] shortRunes = {"Bomb ○", "Bomb □", "Magnesis", "Stasis", "Cryonis", "Camera", "Cycle", "amiibo"};
+                String[] shortRunes = {"Bomb O", "Bomb []", "Magnesis", "Stasis", "Cryonis", "Camera", "Cycle", "amiibo"};
                 for (int r = 0; r < shortRunes.length; r++) {
                     final int runeIdx = r;
                     final String runeLabel = shortRunes[r];
                     final boolean owned = (invRunesOwned & (1 << r)) != 0;
                     final boolean sel = (invActiveRune == r);
-                    TextView pill = makeCardText(11f, sel ? 0xFFFFFFFF : owned ? TEXT_PRIMARY : 0x559EA2AB);
+                    TextView pill = makeText(11f, sel ? 0xFFFFFFFF : owned ? TEXT_PRIMARY : 0x558FA2B2);
                     pill.setText(runeLabel);
                     pill.setGravity(Gravity.CENTER);
                     pill.setPadding(6, 7, 6, 7);
-                    pill.setFocusable(false);
-                    pill.setFocusableInTouchMode(false);
                     if (sel || owned) pill.setTypeface(Typeface.DEFAULT_BOLD);
-                    styleBox(pill, sel ? 0xFF1A3649 : owned ? BG_CARD_ALT : 0x5512151A,
-                            sel ? CYAN : owned ? CYAN_DIM : 0x33343842, 4f);
+                    styleBox(pill, sel ? 0xFF1A3A4F : owned ? BG_CARD_ALT : 0x55121822,
+                            sel ? CYAN : owned ? CYAN_DIM : 0x33234357, 4f);
                     if (owned) {
                         pill.setOnClickListener(v -> triggerUseItem(
                                 sel ? USE_ACTIVATE_RUNE : USE_SELECT_RUNE, runeIdx, runeLabel));
@@ -1505,19 +1409,14 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     if (r > 0) lp.setMarginStart(5);
                     invRuneStrip.addView(pill, lp);
                 }
-                TextView useRuneBtn = makeCardText(11f, GOLD);
+                TextView useRuneBtn = makeText(11f, GOLD);
                 useRuneBtn.setText("Use (L)");
                 useRuneBtn.setGravity(Gravity.CENTER);
                 useRuneBtn.setTypeface(Typeface.DEFAULT_BOLD);
                 useRuneBtn.setPadding(12, 7, 12, 7);
-                useRuneBtn.setFocusable(false);
-                useRuneBtn.setFocusableInTouchMode(false);
-                styleBox(useRuneBtn, 0xFF282D36, BORDER_ACTIVE, 4f);
+                styleBox(useRuneBtn, 0xFF1F2A38, GOLD, 4f);
                 useRuneBtn.setOnClickListener(v -> triggerUseItem(USE_ACTIVE_RUNE_L, 0, "Active Rune"));
-                LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                ulp.setMarginStart(8);
-                invRuneStrip.addView(useRuneBtn, ulp);
+                invRuneStrip.addView(useRuneBtn, lpMargin(8, 0, 0, 0));
             } else if (invRuneStrip != null) {
                 invRuneStrip.setVisibility(View.GONE);
             }
@@ -1535,9 +1434,16 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 }
                 currentDetailItem = null;
                 invDetailName.setText(INV_CATS[activeInvCat]);
-                invDetailMeta.setText(activeActionNote("Empty category"
-                        + (activeInvCat == 6 ? "  ·  Tap a rune above to switch / Use (L)" : "")));
-                updateEmptyInvActionBtn();
+                invDetailMeta.setText(activeActionNote(activeInvCat == 6 ? "Tap a rune above to switch or activate" : "Empty category"));
+                if (activeInvCat == 6 && invActiveRune >= 0) {
+                    invActionBtn.setVisibility(View.VISIBLE);
+                    invActionBtn.setText("Use Rune (L)");
+                    invActionBtn.setEnabled(true);
+                    styleBtn(invActionBtn, true);
+                    invActionBtn.setOnClickListener(v -> triggerUseItem(USE_ACTIVE_RUNE_L, 0, "Active Rune"));
+                } else {
+                    invActionBtn.setVisibility(View.GONE);
+                }
                 return;
             }
             invStatusText.setVisibility(View.GONE);
@@ -1545,17 +1451,11 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             InvItem inspected = shown.get(0);
             if (selectedInvSlot >= 0) {
                 for (InvItem it : shown) {
-                    if (it.slot == selectedInvSlot) {
-                        inspected = it;
-                        break;
-                    }
+                    if (it.slot == selectedInvSlot) { inspected = it; break; }
                 }
             } else if (!selectedInvActor.isEmpty()) {
                 for (InvItem it : shown) {
-                    if (it.actor.equals(selectedInvActor)) {
-                        inspected = it;
-                        break;
-                    }
+                    if (it.actor.equals(selectedInvActor)) { inspected = it; break; }
                 }
             }
             updateInvDetail(inspected);
@@ -1574,7 +1474,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 }
                 final InvItem it = shown.get(i);
                 FrameLayout cell = makeInvCell(it, it == inspected);
-                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, 152, 1f);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, 148, 1f);
                 if (i % cols != 0) clp.setMarginStart(10);
                 row.addView(cell, clp);
             }
@@ -1582,7 +1482,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             if (rem != 0 && row != null) {
                 for (int k = rem; k < cols; k++) {
                     View spacer = new View(getContext());
-                    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, 152, 1f);
+                    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, 148, 1f);
                     slp.setMarginStart(10);
                     row.addView(spacer, slp);
                 }
@@ -1591,14 +1491,13 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
         private FrameLayout makeInvCell(InvItem it, boolean selected) {
             FrameLayout cell = new FrameLayout(getContext());
-            int fill = it.equipped ? 0xFF182936 : BG_CARD_ALT;
-            int stroke = selected ? BORDER_ACTIVE : it.equipped ? CYAN : 0xFF2E323B;
-            styleBox(cell, fill, stroke, 4f);
+            int fill = it.equipped ? 0xFF142A3A : BG_CARD_ALT;
+            int stroke = selected ? GOLD : it.equipped ? CYAN : CYAN_DIM;
+            styleBox(cell, fill, stroke, 6f);
             cell.setPadding(8, 8, 8, 8);
-            cell.setFocusable(false);
-            cell.setFocusableInTouchMode(false);
             cell.setOnClickListener(v -> {
-                if (selected && (it.type == 0 || it.type == 3) && !it.equipped) {
+                boolean quickEquippable = (it.type == 0 || it.type == 1 || it.type == 2 || it.type == 3);
+                if (selected && quickEquippable && !it.equipped) {
                     triggerUseItem(USE_EQUIP_SLOT, it.slot, it.name);
                     return;
                 }
@@ -1608,63 +1507,58 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 renderInventoryGrid();
             });
 
-            TextView fallback = makeCardText(11f, TEXT_MUTED);
-            fallback.setText(!it.name.isEmpty() ? it.name : shortItem(it.actor));
+            TextView fallback = makeText(11f, TEXT_MUTED);
+            fallback.setText(it.name);
             fallback.setGravity(Gravity.CENTER);
             cell.addView(fallback, matchParent());
 
             ImageView icon = new ImageView(getContext());
-            icon.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
             FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            ilp.setMargins(6, 6, 6, 18);
+            ilp.setMargins(6, 4, 6, 20);
             cell.addView(icon, ilp);
             bindItemIcon(it.actor, icon, fallback);
 
             if (it.equipped) {
-                TextView eqTag = makeCardText(10f, 0xFF091018);
+                TextView eqTag = makeText(10f, 0xFF071019);
                 eqTag.setText("E");
                 eqTag.setTypeface(Typeface.DEFAULT_BOLD);
-                eqTag.setGravity(Gravity.CENTER);
                 eqTag.setPadding(6, 1, 6, 1);
                 GradientDrawable eb = new GradientDrawable();
                 eb.setColor(CYAN);
-                eb.setCornerRadius(2f);
+                eb.setCornerRadius(3f);
                 eqTag.setBackground(eb);
-                FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(
+                cell.addView(eqTag, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.TOP | Gravity.START);
-                cell.addView(eqTag, elp);
+                        Gravity.TOP | Gravity.START));
             }
 
             String badge = invBadgeText(it);
             if (!badge.isEmpty()) {
-                TextView cnt = makeCardText(11f, 0xFFFFFFFF);
+                TextView cnt = makeText(11f, 0xFFFFFFFF);
                 cnt.setText(badge);
                 cnt.setTypeface(Typeface.DEFAULT_BOLD);
                 cnt.setPadding(6, 1, 6, 1);
                 GradientDrawable cb = new GradientDrawable();
-                cb.setColor(0xCC0B0D10);
-                cb.setStroke(1, 0xFF3E434D);
+                cb.setColor(0xCC071019);
+                cb.setStroke(1, CYAN_DIM);
                 cb.setCornerRadius(3f);
                 cnt.setBackground(cb);
-                FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                cell.addView(cnt, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.BOTTOM | Gravity.END);
-                cell.addView(cnt, clp);
+                        Gravity.BOTTOM | Gravity.END));
             }
 
-            TextView nameLbl = makeCardText(10f, TEXT_PRIMARY);
+            TextView nameLbl = makeText(10f, TEXT_PRIMARY);
             nameLbl.setText(it.name);
             nameLbl.setSingleLine(true);
             nameLbl.setEllipsize(TextUtils.TruncateAt.END);
             FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM | Gravity.START);
-            nlp.setMarginEnd(38);
+            nlp.setMarginEnd(badge.isEmpty() ? 0 : 38);
             cell.addView(nameLbl, nlp);
-
             return cell;
         }
 
@@ -1682,15 +1576,9 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 try {
                     if (presStopped) return;
                     int[] raw = nativeItemIcon(actor);
-                    if (raw == null || raw.length < 3) {
-                        invIconFailed.add(actor);
-                        return;
-                    }
+                    if (raw == null || raw.length < 3) { invIconFailed.add(actor); return; }
                     int w = raw[0], h = raw[1];
-                    if (w <= 0 || h <= 0 || raw.length < 2 + w * h) {
-                        invIconFailed.add(actor);
-                        return;
-                    }
+                    if (w <= 0 || h <= 0 || raw.length < 2 + w * h) { invIconFailed.add(actor); return; }
                     final Bitmap bmp = Bitmap.createBitmap(raw, 2, w, w, h, Bitmap.Config.ARGB_8888);
                     invIconCache.put(actor, bmp);
                     ui.post(() -> {
@@ -1705,7 +1593,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
 
         private void refreshIconsForActor(String actor, Bitmap bmp) {
-            if (invGridHost == null) return;
+            if (invGridHost == null || bmp.isRecycled()) return;
             for (int r = 0; r < invGridHost.getChildCount(); r++) {
                 View rowV = invGridHost.getChildAt(r);
                 if (!(rowV instanceof LinearLayout)) continue;
@@ -1718,12 +1606,50 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                             cell.getChildAt(0) instanceof TextView &&
                             cell.getChildAt(1) instanceof ImageView) {
                         ImageView iv = (ImageView) cell.getChildAt(1);
-                        if (actor.equals(iv.getTag()) && !bmp.isRecycled()) {
+                        if (actor.equals(iv.getTag())) {
                             iv.setImageBitmap(bmp);
                             cell.getChildAt(0).setVisibility(View.GONE);
                         }
                     }
                 }
+            }
+        }
+
+        private void updateInvDetail(InvItem it) {
+            if (it == null) return;
+            currentDetailItem = it;
+            invDetailName.setText(it.name + (it.equipped ? "  [Equipped]" : ""));
+            String badge = invBadgeText(it);
+            String stat = "";
+            if (it.type == 0 || it.type == 1 || it.type == 3) {
+                stat = !badge.isEmpty() ? (" · Durability " + badge) : "";
+            } else if (!badge.isEmpty()) {
+                stat = " · Qty " + badge;
+            }
+            String meta = invTypeLabel(it.type) + stat;
+            if ((it.type == 0 || it.type == 3) && !it.equipped) meta += " · Tap again or Equip";
+            else if ((it.type == 1 || it.type == 2) && !it.equipped) meta += " · Hold ZR + Tap Swap";
+            invDetailMeta.setText(activeActionNote(meta));
+
+            invActionBtn.setVisibility(View.VISIBLE);
+            if (it.type == 0 || it.type == 1 || it.type == 2 || it.type == 3) {
+                if (it.equipped) {
+                    invActionBtn.setText("Equipped");
+                    invActionBtn.setEnabled(false);
+                    styleBox(invActionBtn, 0xFF142A3A, CYAN, 4f);
+                    invActionBtn.setTextColor(CYAN);
+                    invActionBtn.setOnClickListener(null);
+                } else {
+                    invActionBtn.setText((it.type == 1 || it.type == 2) ? "Swap (ZR)" : "Equip");
+                    invActionBtn.setEnabled(true);
+                    styleBtn(invActionBtn, true);
+                    invActionBtn.setOnClickListener(v -> triggerUseItem(USE_EQUIP_SLOT, it.slot, it.name));
+                }
+            } else {
+                invActionBtn.setText("Pause (+)");
+                invActionBtn.setEnabled(true);
+                styleBtn(invActionBtn, false);
+                invActionBtn.setOnClickListener(v -> safeAction(QA_GAME_PAUSE, 1));
             }
         }
 
@@ -1738,22 +1664,19 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             String msg;
             switch (code) {
                 case 0: msg = label + ": already active / equipped"; break;
-                case 1: msg = "Using " + label + "..."; break;
-                case 2: msg = "Close game menu (+) before quick-swapping"; break;
-                case 3: msg = "Release ZR before quick-swapping sword/shield"; break;
-                case 5: msg = label + ": equip or eat from Pause (+)"; break;
-                default: msg = "Load into gameplay to use " + label; break;
+                case 1: msg = "Swapping to " + label + "..."; break;
+                case 2: msg = "Close game pause menu (+) before quick-swapping"; break;
+                case 3: msg = "Release ZR before quick-swapping weapon/shield"; break;
+                case 5: msg = "Hold ZR to quick-swap bows/arrows, or use Pause (+)"; break;
+                default: msg = "Enter gameplay to use " + label; break;
             }
             invActionNote = msg;
             invActionNoteUntilMs = android.os.SystemClock.uptimeMillis() + 2600L;
-            if (currentDetailItem != null) {
-                updateInvDetail(currentDetailItem);
-            } else if (invDetailMeta != null) {
-                invDetailMeta.setText(msg);
-            }
+            if (currentDetailItem != null) updateInvDetail(currentDetailItem);
+            else if (invDetailMeta != null) invDetailMeta.setText(msg);
             if (code == 1) {
-                ui.postDelayed(() -> refreshInventory(true), 450);
-                ui.postDelayed(() -> refreshInventory(true), 950);
+                ui.postDelayed(() -> refreshInventory(true), 600);
+                ui.postDelayed(() -> refreshInventory(true), 1200);
             }
         }
 
@@ -1763,190 +1686,12 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 int code = 4;
                 try {
                     if (!presStopped) code = nativeUseItem(action, param);
-                } catch (Throwable ignored) {
-                }
-                final int result = code;
+                } catch (Throwable ignored) { }
+                final int res = code;
                 ui.post(() -> {
-                    if (!presStopped) showUseFeedback(result, label);
+                    if (!presStopped) showUseFeedback(res, label);
                 });
             });
-        }
-
-        private void updateEmptyInvActionBtn() {
-            if (invActionBtn == null) return;
-            if (activeInvCat == 6 && invActiveRune >= 0) {
-                invActionBtn.setVisibility(View.VISIBLE);
-                invActionBtn.setEnabled(true);
-                invActionBtn.setText("Use Rune (L)");
-                styleBtn(invActionBtn, true);
-                invActionBtn.setOnClickListener(v -> triggerUseItem(USE_ACTIVE_RUNE_L, 0, "Active Rune"));
-            } else {
-                invActionBtn.setVisibility(View.GONE);
-            }
-        }
-
-        private void updateInvDetail(InvItem it) {
-            if (it == null) return;
-            currentDetailItem = it;
-            invDetailName.setText(it.name + (it.equipped ? "  [Equipped]" : ""));
-            String badge = invBadgeText(it);
-            String stat = "";
-            if (it.type == 0 || it.type == 1 || it.type == 3) {
-                stat = !badge.isEmpty() ? ("  ·  Durability " + badge) : "";
-            } else if (!badge.isEmpty()) {
-                stat = "  ·  Count " + badge;
-            }
-            String baseMeta = invTypeLabel(it.type) + stat;
-            if ((it.type == 0 || it.type == 3) && !it.equipped) {
-                baseMeta += "  ·  Tap again or Equip";
-            }
-            invDetailMeta.setText(activeActionNote(baseMeta));
-
-            if (invActionBtn == null) return;
-            if (it.type == 0 || it.type == 3) {
-                invActionBtn.setVisibility(View.VISIBLE);
-                if (it.equipped) {
-                    invActionBtn.setText("Equipped");
-                    invActionBtn.setEnabled(false);
-                    invActionBtn.setTag(null);
-                    styleBox(invActionBtn, 0xFF182936, CYAN, 4f);
-                    invActionBtn.setTextColor(CYAN);
-                    invActionBtn.setOnClickListener(null);
-                } else {
-                    invActionBtn.setText("Equip");
-                    invActionBtn.setEnabled(true);
-                    styleBtn(invActionBtn, true);
-                    invActionBtn.setOnClickListener(v -> triggerUseItem(USE_EQUIP_SLOT, it.slot, it.name));
-                }
-            } else if (activeInvCat == 6 && invActiveRune >= 0) {
-                invActionBtn.setVisibility(View.VISIBLE);
-                invActionBtn.setText("Use Rune (L)");
-                invActionBtn.setEnabled(true);
-                styleBtn(invActionBtn, true);
-                invActionBtn.setOnClickListener(v -> triggerUseItem(USE_ACTIVE_RUNE_L, 0, "Active Rune"));
-            } else {
-                invActionBtn.setVisibility(View.VISIBLE);
-                invActionBtn.setText("Pause (+)");
-                invActionBtn.setEnabled(false);
-                invActionBtn.setTag(null);
-                styleBox(invActionBtn, BG_CARD_ALT, CYAN_DIM, 4f);
-                invActionBtn.setTextColor(TEXT_MUTED);
-                invActionBtn.setOnClickListener(null);
-            }
-        }
-
-        private LinearLayout buildPerfPage() {
-            LinearLayout page = new LinearLayout(getContext());
-            page.setOrientation(LinearLayout.VERTICAL);
-
-            FrameLayout chartBox = new FrameLayout(getContext());
-            styleBox(chartBox, BG_CARD, CYAN_DIM, 6f);
-            chartBox.setPadding(12, 12, 12, 12);
-            frameHist = new FrameHistoryView(getContext());
-            chartBox.addView(frameHist, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 220));
-            page.addView(chartBox, lpMargin(0, 0, 0, 12));
-
-            perfDetailText = makeCardText(14f, TEXT_PRIMARY);
-            driverText = makeCardText(12f, TEXT_MUTED);
-            LinearLayout detailCol = new LinearLayout(getContext());
-            detailCol.setOrientation(LinearLayout.VERTICAL);
-            detailCol.addView(perfDetailText);
-            detailCol.addView(driverText, lpMargin(0, 6, 0, 0));
-            page.addView(wrapViewCard(detailCol), lpMargin(0, 0, 0, 12));
-
-            TextView fpsHdr = makeCardText(12f, GOLD);
-            fpsHdr.setText("FRAME PACING TARGET");
-            fpsHdr.setTypeface(Typeface.DEFAULT_BOLD);
-            page.addView(fpsHdr, lpMargin(4, 0, 0, 6));
-
-            LinearLayout fpsRow = new LinearLayout(getContext());
-            fpsRow.setOrientation(LinearLayout.HORIZONTAL);
-            pBtnAuto = makeBtn("Auto", () -> safeAction(1, 0));
-            pBtn20 = makeBtn("20 FPS", () -> safeAction(1, 3));
-            pBtn30 = makeBtn("30 FPS", () -> safeAction(1, 1));
-            pBtn40 = makeBtn("40 FPS (120Hz)", () -> safeAction(1, 4));
-            pBtn60 = makeBtn("60 FPS", () -> safeAction(1, 2));
-            addWeighted(fpsRow, pBtnAuto, pBtn20, pBtn30, pBtn40, pBtn60);
-            page.addView(fpsRow, lpMargin(0, 0, 0, 12));
-
-            TextView togHdr = makeCardText(12f, GOLD);
-            togHdr.setText("RENDERING & THERMAL CONTROLS");
-            togHdr.setTypeface(Typeface.DEFAULT_BOLD);
-            page.addView(togHdr, lpMargin(4, 0, 0, 6));
-
-            LinearLayout togRow = new LinearLayout(getContext());
-            togRow.setOrientation(LinearLayout.HORIZONTAL);
-            pBtnHud = makeBtn("Top Perf HUD", () -> safeAction(2, curShowFps ? 0 : 1));
-            pBtnShadows = makeBtn("Shadows", () -> safeAction(3, curShadows ? 0 : 1));
-            pBtnThermal = makeBtn("Thermal Cap", () -> safeAction(4, curThermalCap ? 0 : 1));
-            pBtnMenu = makeBtn("Toggle In-Game Menu", () -> safeAction(5, 0));
-            addWeighted(togRow, pBtnHud, pBtnShadows, pBtnThermal, pBtnMenu);
-            page.addView(togRow, lpMargin(0, 0, 0, 12));
-
-            TextView camHdr = makeCardText(12f, GOLD);
-            camHdr.setText("CAMERA SENSITIVITY (RIGHT STICK)");
-            camHdr.setTypeface(Typeface.DEFAULT_BOLD);
-            page.addView(camHdr, lpMargin(4, 0, 0, 6));
-
-            LinearLayout camRow = new LinearLayout(getContext());
-            camRow.setOrientation(LinearLayout.HORIZONTAL);
-            cBtn100 = makeBtn("100%", () -> safeAction(6, 100));
-            cBtn150 = makeBtn("150%", () -> safeAction(6, 150));
-            cBtn200 = makeBtn("200%", () -> safeAction(6, 200));
-            cBtn300 = makeBtn("300%", () -> safeAction(6, 300));
-            cBtnCurve = makeBtn("Curve: Stock", () -> safeAction(7, (curCamCurve + 1) % 3));
-            addWeighted(camRow, cBtn100, cBtn150, cBtn200, cBtn300, cBtnCurve);
-            page.addView(camRow);
-
-            return page;
-        }
-
-        private void switchTab(int idx) {
-            activeTab = idx;
-            if (prefs != null) prefs.edit().putInt(KEY_TAB, idx).apply();
-            boolean showMapContainer = idx == 0 || idx == 1;
-            pageSlate.setVisibility(showMapContainer ? View.VISIBLE : View.GONE);
-            pageInv.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
-            pagePerf.setVisibility(idx == 3 ? View.VISIBLE : View.GONE);
-            stylePauseTab(tabSlateBtn, idx == 0);
-            stylePauseTab(tabMapBtn, idx == 1);
-            stylePauseTab(tabInvBtn, idx == 2);
-            stylePauseTab(tabPerfBtn, idx == 3);
-            applyMapLayout();
-            if (idx == 2) refreshInventory(true);
-        }
-
-        private void applyMapLayout() {
-            boolean mapOnly = activeTab == 1;
-            boolean edgeToEdge = mapOnly && mapFullscreen;
-            topBar.setVisibility(edgeToEdge ? View.GONE : View.VISIBLE);
-            tabRow.setVisibility(edgeToEdge ? View.GONE : View.VISIBLE);
-            if (edgeToEdge) {
-                rootLayout.setPadding(0, 0, 0, 0);
-                mapCard.setPadding(0, 0, 0, 0);
-                styleBox(mapCard, BG_CARD, 0x00000000, 0f);
-            } else {
-                rootLayout.setPadding(20, 14, 20, 14);
-                mapCard.setPadding(8, 8, 8, 8);
-                styleBox(mapCard, BG_CARD, CYAN_DIM, 6f);
-            }
-            slateRightCol.setVisibility(mapOnly ? View.GONE : View.VISIBLE);
-            LinearLayout.LayoutParams mlp = (LinearLayout.LayoutParams) mapCard.getLayoutParams();
-            mlp.weight = mapOnly ? 1f : 0.56f;
-            mlp.setMarginEnd(mapOnly ? 0 : 12);
-            mapCard.setLayoutParams(mlp);
-            mapHudBadge.setVisibility(mapOnly ? View.VISIBLE : View.GONE);
-            btnMapFullscreen.setVisibility(mapOnly ? View.VISIBLE : View.GONE);
-            btnMapFullscreen.setText(edgeToEdge ? "Show Bar" : "Full Screen");
-            styleBtn(btnMapFullscreen, edgeToEdge);
-        }
-
-        private void updateMapFollowButton() {
-            if (btnFollow != null && mapView != null) {
-                styleBtn(btnFollow, mapView.isFollowPlayer());
-                setTextIfChanged(btnFollow, mapView.isFollowPlayer() ? "Following" : "Recenter");
-            }
         }
 
         private void safeAction(int action, int value) {
@@ -1962,6 +1707,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 double gpuMs = st.optDouble("gpuMs", 0);
                 int fpsMode = st.optInt("fpsMode", 1);
                 int fpsNow = st.optInt("fpsNow", 1);
+                String gpu = st.optString("gpu", "--");
                 double battPct = st.optDouble("battPct", -1);
                 double battTemp = st.optDouble("battTempC", -1);
                 double watts = st.optDouble("watts", 0);
@@ -1970,28 +1716,19 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 curShowFps = st.optBoolean("showFps", true);
                 curShadows = st.optBoolean("shadows", true);
                 curThermalCap = st.optBoolean("thermalCap", true);
-
-                if (st.optInt("dualScreen", -1) != mode) {
-                    int next = st.optInt("dualScreen", -1);
-                    if (next == 0) {
-                        setMode(0);
-                        return;
-                    }
+                if (st.optInt("dualScreen", -1) == 0 && onDisableDual != null) {
+                    onDisableDual.run();
+                    return;
                 }
 
-                String targetLabel = fpsNow == 4 ? "40" : fpsNow == 2 ? "60" : fpsNow == 3 ? "20" : fpsNow == 1 ? "30" : "Auto";
+                String targetLbl = fpsNow == 4 ? "40" : fpsNow == 2 ? "60" : fpsNow == 3 ? "20" : fpsNow == 1 ? "30" : "Auto";
                 float targetNum = fpsNow == 4 ? 40f : fpsNow == 2 ? 60f : fpsNow == 3 ? 20f : 30f;
 
-                setTextIfChanged(topStatsBadge, String.format(Locale.ROOT,
-                        "%.1f / %s FPS  ·  GPU %.1f ms  ·  v%d",
-                        fps, targetLabel, gpuMs, st.optInt("gameVersion", 0)));
-                topStatsBadge.setTextColor(fps >= targetNum * 0.9f ? GREEN : fps >= targetNum * 0.65f ? AMBER : TEXT_PRIMARY);
-
-                String thText = thermal >= 3 ? "HOT" : thermal >= 0 ? "OK" : "--";
-                setTextIfChanged(topBatteryBadge, String.format(Locale.ROOT,
-                        "%.0f%%  ·  %.1f°C  ·  %.2f W  ·  %s",
-                        battPct, battTemp, watts, thText));
-                topBatteryBadge.setTextColor(thermal >= 3 ? RED : thermal == 2 ? AMBER : TEXT_MUTED);
+                String thStr = thermal >= 3 ? "HOT" : thermal >= 0 ? "OK" : "--";
+                setTextIfChanged(headerStats, String.format(Locale.ROOT,
+                        "%.1f/%s FPS · %.1f ms · %.0f%% · %.1f°C",
+                        fps, targetLbl, gpuMs, battPct, battTemp));
+                headerStats.setTextColor(fps >= targetNum * 0.9f ? GREEN : fps >= targetNum * 0.65f ? AMBER : TEXT_MUTED);
 
                 boolean inGame = st.optBoolean("inGame", false);
                 boolean worldReady = st.optBoolean("worldReady", false);
@@ -2001,122 +1738,83 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 double h = st.optDouble("heading", 0);
                 int towers = st.optInt("towers", -1);
 
-                mapView.updateTelemetry(inGame, worldReady, map, x, y, z, h, hasH, towers);
+                mapView.updateTelemetry(inGame, worldReady, map, x, z, h, hasH, towers);
                 updateMapFollowButton();
-                if (mapHudBadge != null) {
-                    if (!inGame) {
-                        setTextIfChanged(mapHudBadge, String.format(Locale.ROOT, "Launcher · %.1f FPS", fps));
-                    } else if (!worldReady) {
-                        setTextIfChanged(mapHudBadge, String.format(Locale.ROOT, "Loading (v%d) · %.1f FPS",
-                                st.optInt("gameVersion", 0), fps));
-                    } else {
-                        String hdgCompact = hasH ? String.format(Locale.ROOT, "%s %.0f°", cardinal(h), h) : "--";
-                        String towerStr = towers >= 0
-                                ? String.format(Locale.ROOT, " · Towers %d/15", Integer.bitCount(towers & 0x7FFF))
-                                : "";
-                        setTextIfChanged(mapHudBadge, String.format(Locale.ROOT,
-                                "%s%s · %.0f, %.0f (Alt %.0fm) · %s · %.1f FPS",
-                                map, towerStr, x, z, y, hdgCompact, fps));
-                    }
-                }
 
+                String hdgCompact = hasH ? String.format(Locale.ROOT, "%s %.0f°", cardinal(h), h) : "--";
                 if (!inGame) {
-                    setTextIfChanged(worldText, "Prelaunch / Launcher active\n\nStart BOTW to view live Hyrule map");
-                    setTextIfChanged(runeText, "Rune: --");
-                    setTextIfChanged(gearText, "Sword: --\nBow: --\nShield: --\nArrows: --");
+                    setTextIfChanged(mapOverlayHud, String.format(Locale.ROOT, "Prelaunch · %.1f FPS", fps));
+                    setTextIfChanged(statusWorldText, "Launcher active\nStart BOTW to view live location");
+                    setTextIfChanged(statusGearText, "Weapon: --\nBow: --\nShield: --\nArrows: --");
+                    setTextIfChanged(statusRuneText, "Rune: --");
                     compass.setHeading(0, false);
-                    if (slateUseRuneBtn != null) slateUseRuneBtn.setVisibility(View.GONE);
                 } else if (!worldReady) {
-                    setTextIfChanged(worldText, "Loading / Title Screen\nGame v" + st.optInt("gameVersion", 0));
-                    setTextIfChanged(runeText, "Rune: --");
-                    setTextIfChanged(gearText, "Waiting for Hyrule world pointer...");
+                    setTextIfChanged(mapOverlayHud, String.format(Locale.ROOT, "Loading (v%d) · %.1f FPS",
+                            st.optInt("gameVersion", 0), fps));
+                    setTextIfChanged(statusWorldText, "Title / Loading screen\nv" + st.optInt("gameVersion", 0));
+                    setTextIfChanged(statusGearText, "Waiting for Hyrule world...");
+                    setTextIfChanged(statusRuneText, "Rune: --");
                     compass.setHeading(0, false);
-                    if (slateUseRuneBtn != null) slateUseRuneBtn.setVisibility(View.GONE);
                 } else {
-                    int curRune = st.optInt("rune", -1);
-                    String hdgStr = hasH ? String.format(Locale.ROOT, "%.0f° (%s)", h, cardinal(h)) : "--";
-                    setTextIfChanged(worldText, String.format(Locale.ROOT,
-                            "Area: %s\nPos: %.0f, %.0f, %.0f\nAlt: %.0f m\nHdg: %s",
-                            map, x, y, z, y, hdgStr));
+                    String towerStr = towers >= 0
+                            ? String.format(Locale.ROOT, "Towers %d/15", Integer.bitCount(towers & 0x7FFF))
+                            : "Towers --";
+                    setTextIfChanged(mapOverlayHud, String.format(Locale.ROOT,
+                            "%s · %s · %.0f, %.0f · %s",
+                            map, towerStr, x, z, hdgCompact));
+                    setTextIfChanged(statusWorldText, String.format(Locale.ROOT,
+                            "Area: %s\nPos: %.0f, %.0f, %.0f\nHeading: %s\n%s",
+                            map, x, y, z, hdgCompact, towerStr));
                     compass.setHeading(h, hasH);
-                    setTextIfChanged(runeText, "Rune: " + runeName(curRune));
-                    if (slateUseRuneBtn != null) {
-                        slateUseRuneBtn.setVisibility(curRune >= 0 ? View.VISIBLE : View.GONE);
-                        styleBtn(slateUseRuneBtn, curRune >= 0);
-                    }
-                    setTextIfChanged(gearText, String.format(Locale.ROOT,
-                            "Sword: %s\nBow: %s\nShield: %s\nArrows: %s",
-                            shortItem(st.optString("sword", "")),
-                            shortItem(st.optString("bow", "")),
-                            shortItem(st.optString("shield", "")),
-                            shortItem(st.optString("arrows", ""))));
+                    setTextIfChanged(statusGearText, String.format(Locale.ROOT,
+                            "Weapon: %s\nBow: %s\nShield: %s\nArrows: %s",
+                            displayGear(st.optString("sword", "")),
+                            displayGear(st.optString("bow", "")),
+                            displayGear(st.optString("shield", "")),
+                            displayGear(st.optString("arrows", ""))));
+                    setTextIfChanged(statusRuneText, "Rune: " + runeName(st.optInt("rune", -1)));
                 }
 
-                setTextIfChanged(quickStatusText, String.format(Locale.ROOT,
-                        "Quick Target (%s) · Shadows %s · Thermal %s",
-                        targetLabel, curShadows ? "On" : "Off", curThermalCap ? "On" : "Off"));
-                styleBtn(qBtn30, fpsMode == 1);
-                styleBtn(qBtn40, fpsMode == 4);
-                styleBtn(qBtn60, fpsMode == 2);
-                styleBtn(qBtnHud, curShowFps);
+                setTextIfChanged(statusPerfText, String.format(Locale.ROOT,
+                        "%.1f / %s FPS · GPU %.2f ms · %.1f°C · %.2f W · Headroom %.2f · %s",
+                        fps, targetLbl, gpuMs, battTemp, watts, headroom, thStr));
+                setTextIfChanged(statusDriverText, "Driver: " + gpu);
 
-                // Tab 3 updates
-                if (activeTab == 3) {
-                    frameHist.pushSample((float) fps, (float) gpuMs, targetNum);
-                    String hrStr = headroom >= 0 ? String.format(Locale.ROOT, "%.0f%%", headroom * 100.0) : "--";
-                    setTextIfChanged(perfDetailText, String.format(Locale.ROOT,
-                            "Framerate: %.1f FPS (Configured: %s · Active: %s)   ·   GPU Frame: %.2f ms\n"
-                                    + "Battery: %.0f%%   ·   Temp: %.1f°C   ·   Power: %.2f W   ·   Thermal Status: %d   ·   Headroom: %s",
-                            fps, modeName(fpsMode), targetLabel, gpuMs,
-                            battPct, battTemp, watts, thermal, hrStr));
-                    setTextIfChanged(driverText, "Vulkan Device / Driver: " + st.optString("gpu", "--"));
-                } else {
-                    frameHist.pushSample((float) fps, (float) gpuMs, targetNum);
-                }
-
-                styleBtn(pBtnAuto, fpsMode == 0);
-                styleBtn(pBtn20, fpsMode == 3);
-                styleBtn(pBtn30, fpsMode == 1);
-                styleBtn(pBtn40, fpsMode == 4);
-                styleBtn(pBtn60, fpsMode == 2);
-                styleBtn(pBtnHud, curShowFps);
-                styleBtn(pBtnShadows, curShadows);
-                styleBtn(pBtnThermal, curThermalCap);
-                styleBtn(pBtnMenu, false);
+                styleBtn(sBtn30, fpsMode == 1);
+                styleBtn(sBtn40, fpsMode == 4);
+                styleBtn(sBtn60, fpsMode == 2);
+                styleBtn(sBtnHud, curShowFps);
+                styleBtn(sBtnShadows, curShadows);
+                styleBtn(sBtnThermal, curThermalCap);
+                styleBtn(sBtnMenu, false);
                 styleBtn(headerMenuBtn, false);
+
                 int camPct = (int) Math.round(st.optDouble("camSens", 1.0) * 100.0);
                 curCamCurve = st.optInt("camCurve", 0);
                 styleBtn(cBtn100, camPct == 100);
                 styleBtn(cBtn150, camPct == 150);
                 styleBtn(cBtn200, camPct == 200);
                 styleBtn(cBtn300, camPct == 300);
-                String curveLbl = curCamCurve == 2 ? "Curve: Linear" : curCamCurve == 1 ? "Curve: Fast" : "Curve: Stock";
-                setTextIfChanged(cBtnCurve, curveLbl);
+                setTextIfChanged(cBtnCurve, curCamCurve == 2 ? "Curve: Linear" : curCamCurve == 1 ? "Curve: Fast" : "Curve: Stock");
                 styleBtn(cBtnCurve, curCamCurve != 0);
-                if (activeTab == 2 && (invPollTick++ % 4 == 0)) {
+
+                if (activeTab == 1 && (invPollTick++ % 4 == 0)) {
                     refreshInventory(false);
                 }
             } catch (Throwable ignored) { }
         }
 
-        private String modeName(int m) {
-            switch (m) {
-                case 0: return "Auto";
-                case 1: return "30";
-                case 2: return "60";
-                case 3: return "20";
-                case 4: return "40";
-                default: return String.valueOf(m);
-            }
+        private static String displayGear(String s) {
+            return (s == null || s.isEmpty()) ? "--" : s;
         }
 
-        private String cardinal(double deg) {
+        private static String cardinal(double deg) {
             double d = ((deg % 360.0) + 360.0) % 360.0;
             String[] dirs = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
             return dirs[(int) Math.round(d / 45.0) % 8];
         }
 
-        private String runeName(int r) {
+        private static String runeName(int r) {
             switch (r) {
                 case 0: return "Remote Bomb (Round)";
                 case 1: return "Remote Bomb (Square)";
@@ -2130,47 +1828,56 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             }
         }
 
-        private String shortItem(String s) {
-            if (s == null || s.isEmpty()) return "--";
-            if (s.startsWith("Weapon_") || s.startsWith("Armor_")) {
-                return s.replace("Weapon_", "").replace("Armor_", "");
-            }
-            return s;
+        private LinearLayout makeCardBox() {
+            LinearLayout box = new LinearLayout(getContext());
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(14, 12, 14, 12);
+            styleBox(box, BG_CARD, CYAN_DIM, 8f);
+            return box;
         }
 
-        private TextView makeCardText(float sp, int color) {
+        private TextView makeText(float sp, int color) {
             TextView tv = new TextView(getContext());
             tv.setTextColor(color);
             tv.setTextSize(sp);
             return tv;
         }
 
-        private void styleBox(View v, int fill, int stroke, float radius) {
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(fill);
-            bg.setCornerRadius(radius);
-            bg.setStroke(2, stroke);
-            v.setBackground(bg);
+        private TextView makeTabPill(String label, Runnable onClick) {
+            TextView tv = makeText(13f, TEXT_PRIMARY);
+            tv.setText(label);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setPadding(16, 8, 16, 8);
+            tv.setSingleLine(true);
+            tv.setOnClickListener(v -> onClick.run());
+            styleTabPill(tv, false);
+            return tv;
         }
 
-        private LinearLayout wrapViewCard(View child) {
-            LinearLayout box = new LinearLayout(getContext());
-            box.setOrientation(LinearLayout.VERTICAL);
-            box.setPadding(14, 11, 14, 11);
-            styleBox(box, BG_CARD, CYAN_DIM, 6f);
-            box.addView(child);
-            return box;
+        private TextView makeMapActionPill(String label, Runnable onClick) {
+            TextView tv = makeText(12f, TEXT_PRIMARY);
+            tv.setText(label);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setPadding(14, 8, 14, 8);
+            tv.setOnClickListener(v -> onClick.run());
+            styleTabPill(tv, false);
+            return tv;
+        }
+
+        private void styleTabPill(TextView tv, boolean active) {
+            styleBox(tv, active ? 0xFF163547 : BG_CARD_ALT, active ? CYAN : CYAN_DIM, 6f);
+            tv.setTextColor(active ? CYAN : TEXT_PRIMARY);
         }
 
         private Button makeBtn(String label, Runnable onClick) {
             Button b = new Button(getContext());
             b.setText(label);
             b.setAllCaps(false);
-            b.setTextSize(13f);
+            b.setTextSize(12f);
             b.setGravity(Gravity.CENTER);
             b.setMinimumHeight(0);
             b.setMinHeight(0);
-            b.setPadding(12, 9, 12, 9);
+            b.setPadding(12, 8, 12, 8);
             b.setFocusable(false);
             b.setFocusableInTouchMode(false);
             b.setOnClickListener(v -> onClick.run());
@@ -2178,65 +1885,40 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             return b;
         }
 
-        private void setTextIfChanged(TextView tv, String text) {
+        private void styleBtn(TextView b, boolean active) {
+            styleBox(b, active ? 0xFF163547 : BG_CARD_ALT, active ? GOLD : CYAN_DIM, 5f);
+            b.setTextColor(active ? GOLD : TEXT_PRIMARY);
+        }
+
+        private static void styleBox(View v, int fill, int stroke, float radius) {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(fill);
+            bg.setCornerRadius(radius);
+            bg.setStroke(2, stroke);
+            v.setBackground(bg);
+        }
+
+        private static void setTextIfChanged(TextView tv, String text) {
             if (tv != null && !TextUtils.equals(tv.getText(), text)) tv.setText(text);
         }
 
-        private void stylePauseTab(Button b, boolean active) {
-            String key = active ? "tab_on" : "tab_off";
-            if (key.equals(b.getTag())) return;
-            b.setTag(key);
-            GradientDrawable fill = new GradientDrawable();
-            fill.setColor(active ? BG_CARD_ALT : BG_CARD);
-            GradientDrawable line = new GradientDrawable();
-            line.setColor(active ? TEXT_PRIMARY : 0xFF2D3139);
-            LayerDrawable layers = new LayerDrawable(new Drawable[]{fill, line});
-            layers.setLayerInset(1, 8, 0, 8, 0);
-            layers.setLayerGravity(1, Gravity.BOTTOM);
-            layers.setLayerHeight(1, active ? 4 : 1);
-            b.setBackground(layers);
-            b.setTextColor(active ? TEXT_PRIMARY : TEXT_MUTED);
-            b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        private static FrameLayout.LayoutParams matchParent() {
+            return new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         }
 
-        private void styleBtn(Button b, boolean active) {
-            Object prev = b.getTag();
-            if (prev instanceof Boolean && (Boolean) prev == active) return;
-            b.setTag(active);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(active ? 0xFF282D36 : BG_CARD_ALT);
-            bg.setCornerRadius(4f);
-            bg.setStroke(2, active ? BORDER_ACTIVE : CYAN_DIM);
-            b.setBackground(bg);
-            b.setTextColor(active ? TEXT_PRIMARY : TEXT_MUTED);
-        }
-
-        private void addWeighted(LinearLayout row, Button... btns) {
-            row.setWeightSum(btns.length);
-            for (int i = 0; i < btns.length; i++) {
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                if (i > 0) lp.setMarginStart(8);
-                row.addView(btns[i], lp);
-            }
-        }
-
-        private LinearLayout.LayoutParams compactBtnLp(int marginStart) {
+        private static LinearLayout.LayoutParams lpMargin(int l, int t, int r, int b) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.setMarginStart(marginStart);
-            return lp;
-        }
-
-        private FrameLayout.LayoutParams matchParent() {
-            return new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        }
-
-        private LinearLayout.LayoutParams lpMargin(int l, int t, int r, int b) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             lp.setMargins(l, t, r, b);
             return lp;
+        }
+
+        private static void addWeighted(LinearLayout row, View... children) {
+            for (int i = 0; i < children.length; i++) {
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (i > 0) lp.setMarginStart(6);
+                row.addView(children[i], lp);
+            }
         }
     }
 }

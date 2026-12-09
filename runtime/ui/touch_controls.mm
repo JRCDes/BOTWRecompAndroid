@@ -467,7 +467,7 @@ static bool goal_step(uint64_t now) {
         return false;
     }
     if (goal_steps == 0) {
-        if (!goal_done) goal_done = (now < flick_until ? flick_until : now) + 220;
+        if (!goal_done) goal_done = (now < flick_until ? flick_until : now) + 260;
         if (now >= goal_done) {
             if (goal_activate_l) pulse_until[TB_L] = now + PULSE_MS;
             rune_goal = -1;
@@ -476,10 +476,10 @@ static bool goal_step(uint64_t now) {
             g_touch_rx = 0;
             return false;
         }
-    } else if (now - goal_start > 250 && now >= flick_gap_until) {  // (the wheel open first)
+    } else if (now - goal_start > 360 && now >= flick_gap_until) {  // (the wheel opens before first flick)
         flick_dir = goal_steps > 0 ? 1 : -1;
         goal_steps -= flick_dir;
-        flick_until = now + FLICK_MS, flick_gap_until = flick_until + FLICK_MS;
+        flick_until = now + 130, flick_gap_until = flick_until + 130;
     }
     g_touch_rx = now < flick_until ? flick_dir * 32767 : 0, g_touch_ry = 0;
     return true;
@@ -1200,6 +1200,7 @@ extern "C" bool touch_companion_quick_wheel(int dir_kind, int steps) {
     flick_until = flick_gap_until = 0;
     goal_steps = steps;
     pthread_mutex_unlock(&t_lock);
+    fprintf(stderr, "[touch-companion] quick wheel dir=%d bit=%d steps=%d\n", dir_kind, goal_btn_bit, steps);
     return true;
 }
 

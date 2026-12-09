@@ -96,6 +96,11 @@ static void find_romfs_source(char *out, size_t cap, bool *is_dir) {
         }
     }
     if (g_romfs_dir) {
+        if (stat(g_romfs_dir, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            snprintf(out, cap, "%s", g_romfs_dir);
+            *is_dir = true;
+            return;
+        }
         snprintf(out, cap, "%s.bin", g_romfs_dir);
         if (stat(out, &sb) == 0 && S_ISREG(sb.st_mode)) return;
         out[0] = 0;
@@ -116,6 +121,11 @@ static void find_romfs_source(char *out, size_t cap, bool *is_dir) {
                 *is_dir = S_ISDIR(sb.st_mode);
                 return;
             }
+        }
+        snprintf(out, cap, "%s/romfs", root);
+        if (stat(out, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            *is_dir = true;
+            return;
         }
         snprintf(out, cap, "%s/romfs.bin", root);
         if (stat(out, &sb) == 0 && S_ISREG(sb.st_mode)) return;
@@ -478,7 +488,9 @@ static int *parse_map_tower_beco(const uint8_t *d, size_t n, int dim) {
         }
     }
     if (max_id < min_id) return NULL;
-    uint16_t shift = (min_id == 1u && max_id == 15u) ? 1u : 0u;
+    // BOTW MapTower.beco uses 1..15 for MapTower_01..15 (with 0 or >15 outside/border), or 0..14 in 0-indexed variants.
+    uint16_t shift = (max_id == 15u) ? 1u : 0u;
+    LOG("[thor] MapTower.beco: rows=%u div=%u min=%u max=%u shift=%u\n", num_rows, divisor, min_id, max_id, shift);
 
     int *row_lens = (int *)calloc((size_t)(num_rows - 1u), sizeof(int));
     int *grid = (int *)malloc((size_t)dim * (size_t)dim * sizeof(int));
@@ -527,7 +539,7 @@ bool thor_decode_tower_regions(int dim, int **out_grid) {
     if (dim <= 0 || dim > 512 || !out_grid) return false;
     *out_grid = NULL;
     char key[64];
-    snprintf(key, sizeof key, "tower_reg_%d.bin", dim);
+    snprintf(key, sizeof key, "tower_reg2_%d.bin", dim);
     int cw = 0, ch = 0;
     uint32_t *cached = NULL;
     if (cache_read_argb(key, &cw, &ch, &cached)) {
@@ -729,11 +741,16 @@ static void ensure_names_loaded_locked(void) {
     };
     uint8_t *pack_buf = NULL;
     size_t pack_sz = 0;
+    const char *used_pack = NULL;
     const char *pref = preferred_bootup_pack();
-    if (pref) pack_buf = read_rom_file(pref, &pack_sz);
+    if (pref) {
+        pack_buf = read_rom_file(pref, &pack_sz);
+        if (pack_buf) used_pack = pref;
+    }
     for (size_t i = 0; !pack_buf && i < sizeof(k_packs) / sizeof(k_packs[0]); i++) {
         if (pref && !strcmp(pref, k_packs[i])) continue;
         pack_buf = read_rom_file(k_packs[i], &pack_sz);
+        if (pack_buf) used_pack = k_packs[i];
     }
     if (!pack_buf) return;
     g_names.tried = true;
@@ -744,6 +761,7 @@ static void ensure_names_loaded_locked(void) {
     const uint8_t *pbuf = dec_pack ? dec_pack : pack_buf;
     size_t psz = dec_pack ? dec_pack_n : pack_sz;
 
+    int msbt_files = 0;
     SarcArchive bootup;
     if (!sarc_read(pbuf, psz, false, &bootup)) { free(dec_pack); free(pack_buf); return; }
     SarcFile *msg_ssarc = NULL;
@@ -765,8 +783,11 @@ static void ensure_names_loaded_locked(void) {
             for (int i = 0; i < msgs.count; i++) {
                 const char *nm = msgs.files[i].name;
                 size_t len = strlen(nm);
-                if (!strncmp(nm, "ActorMsg/", 9) && len > 5 && !strcmp(nm + len - 5, ".msbt"))
+                if ((!strncmp(nm, "ActorType/", 10) || !strncmp(nm, "ActorMsg/", 9)) &&
+                    len > 5 && !strcmp(nm + len - 5, ".msbt")) {
                     parse_msbt_actor_names(msgs.files[i].data, msgs.files[i].size);
+                    msbt_files++;
+                }
             }
             sarc_free(&msgs);
         }
@@ -776,6 +797,7 @@ static void ensure_names_loaded_locked(void) {
     free(dec_pack);
     free(pack_buf);
     if (g_names.count > 1) qsort(g_names.entries, (size_t)g_names.count, sizeof(*g_names.entries), name_entry_cmp);
+    LOG("[thor] loaded %d item names from %s (%d msbt files)\n", g_names.count, used_pack ? used_pack : "?", msbt_files);
 }
 
 static void format_fallback_name(const char *actor, char *out, size_t cap) {

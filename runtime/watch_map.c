@@ -442,9 +442,10 @@ static int read_towers_safe(void) {
     for (int o = 0xb00; o < 0xd80; o += 8) if (o != 0xc00) offs[noffs++] = o;
 
     for (int k = 0; k < noffs; k++) {
-        uint64_t tp = 0, ptr_base = 0;
+        uint64_t tp = 0, ptr_base = 0, rune_flag = 0;
         int32_t n = 0;
         if (!read_ptr(inst + (uint64_t)offs[k], &tp) ||
+            !scalar_flag_direct(tp, 0x18, 0xa439d800u, 0x1c, &rune_flag) ||
             !read_guest(tp + 0x08, &n, 4) || !read_ptr(tp + 0x10, &ptr_base) ||
             n <= 0 || n > 400000) continue;
 
@@ -474,6 +475,7 @@ static int read_towers_safe(void) {
             memcpy(cached_addrs, addrs, sizeof addrs);
             cached_100 = false;
             have_cache = true;
+            LOG("[thor] towers live tp=+0x%x mask=0x%04x\n", offs[k], mask);
             pthread_mutex_unlock(&t_lock);
             return mask;
         }
@@ -628,6 +630,11 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeQuickAc
             settings_save();
         }
         break;
+    case 8: {
+        extern volatile int g_inject_plus;
+        g_inject_plus = 1;
+        break;
+    }
     default:
         break;
     }
@@ -810,7 +817,7 @@ JNIEXPORT jint JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeUseItem
 
     if (action == 4) {
         if (param < 0 || param >= 420) return 4;
-        if (input_buttons_now() & (1ull << 9)) return 3;  // BTN_ZR held (aiming bow)
+        bool aiming_zr = (input_buttons_now() & (1ull << 9)) != 0;  // BTN_ZR held (aiming bow)
         uint64_t head = 0, lo = 0, hi = 0, node = 0;
         if (!pmdm_bounds(&head, &lo, &hi, &node)) return 4;
 
@@ -837,11 +844,19 @@ JNIEXPORT jint JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeUseItem
         }
 
         if (!complete || target_type < 0) return 4;
-        if (target_type != 0 && target_type != 3) return 5;
+        if ((target_type == 0 || target_type == 3) && aiming_zr) return 3;
+        if (target_type == 1 || target_type == 2) {
+            if (!aiming_zr) return 5;  // Bows/Arrows quick-bar only opens while aiming (ZR)
+        } else if (target_type != 0 && target_type != 3) {
+            return 5;
+        }
         if (target_eq) return 0;
         int start_idx = eq_idx[target_type] >= 0 ? eq_idx[target_type] : 0;
         int steps = target_cat_idx - start_idx;
-        return touch_companion_quick_wheel(target_type == 0 ? 0 : 1, steps) ? 1 : 4;
+        int dir_kind = (target_type == 0 || target_type == 1) ? 0 : 1;  // 0=TB_RIGHT (sword/bow), 1=TB_LEFT (shield/arrow)
+        LOG("[thor-equip] slot=%d type=%d start=%d target=%d steps=%d dir=%d zr=%d\n",
+            (int)param, target_type, start_idx, target_cat_idx, steps, dir_kind, aiming_zr ? 1 : 0);
+        return touch_companion_quick_wheel(dir_kind, steps) ? 1 : 4;
     }
 
     return 4;
