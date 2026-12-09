@@ -243,7 +243,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
             c.save();
             c.translate(cx, cy);
-            if (hasHeading) c.rotate(drawH);
+            if (hasHeading) c.rotate(headingDeg);
             path.reset();
             path.moveTo(0f, -r * 0.72f);
             path.lineTo(r * 0.27f, r * 0.42f);
@@ -992,7 +992,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             }
             c.save();
             c.translate(px, pz);
-            if (hasHeading) c.rotate(headingDeg);
+            if (hasHeading) c.rotate(drawH);
             float a = circular ? 1.25f : 1f;
             playerPath.reset();
             playerPath.moveTo(0f, -13f * s * a);
