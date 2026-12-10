@@ -324,6 +324,22 @@ def _durability_life_arg(gen, a):
 PATCHES_190[0x70007b09e4] = _durability_life_arg
 
 
+# Eat probe (1.9.0, temporary; runtime/native.c rt_pouch_probe): three PauseMenuDataMgr functions that lower an item's
+# count, hooked on the `mov xN, x0` after each prologue (x0 this, x1, x2 and x30 still the caller's).
+def _eat_probe(what, word, reg):
+    def patch(gen, a):
+        assert _w(gen, a) == word, hex(_w(gen, a))
+        return ('{ extern void rt_pouch_probe(const char *, uint64_t, uint64_t, uint64_t, uint64_t); '
+                f'rt_pouch_probe("{what}", c->x[30], c->x[0], c->x[1], c->x[2]); c->x[{reg}] = c->x[0]; }}'
+                f'  /* {a:#x}: mov x{reg}, x0 (eat probe; tools/patches.py) */')
+    return patch
+
+
+PATCHES_190[0x7000d93344] = _eat_probe('count A', 0xaa0003f4, 20)
+PATCHES_190[0x7000d93838] = _eat_probe('count B', 0xaa0003f3, 19)
+PATCHES_190[0x7000d9f110] = _eat_probe('count C', 0xaa0003f5, 21)
+
+
 def patches_for(build_id):
     """The patches for a module, by its build id (sdk and anything unknown: none)."""
     return {BUILD_1_0_0: PATCHES, BUILD_1_6_0: PATCHES_160, BUILD_1_8_2: PATCHES_182, BUILD_1_9_0: PATCHES_190}.get(build_id[:32], {})

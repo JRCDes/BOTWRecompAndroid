@@ -11,7 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "cpu.h"
 #include "hle.h"
+#include "rt.h"
 #include "platform.h"
 #include "settings.h"
 #include "thor_assets.h"
@@ -948,6 +950,42 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeInve
 }
 
 // Returns: 0 = already active/equipped, 1 = queued/triggered, 2 = paused/in menu, 3 = release ZR, 4 = unavailable, 5 = use Pause (+)
+// ---- Direct equip (1.9.0, experimental): the game's own equip, no weapon wheel.
+// uking::ui::PauseMenuDataMgr's equip of one item (0x7000d93168: this, the PouchItem, the item list at this+0x68)
+// clears the equipped item of that type, marks this one and refreshes the equipment, as the game does when it equips
+// a picked-up weapon (0x7000d930f8 calls it under the manager's lock: 0x7000eaff08 / 0x7000eaff18 on this+0x28).
+// Guest functions must run on a guest thread, so the bottom screen only queues the item; thor_game_frame does it at
+// the start of the next frame (runtime/coop.c rt_coop_frame calls it on the game's main thread).
+#define EQ_FN 0x7000d93168ull
+#define EQ_LOCK 0x7000eaff08ull
+#define EQ_UNLOCK 0x7000eaff18ull
+#define GA(a) ((uint64_t)(a) - 0x7000000000ull + MAIN_BASE)
+static volatile int g_equip_req = -1;
+
+void thor_game_frame(Cpu *c) {
+    int slot = __atomic_exchange_n(&g_equip_req, -1, __ATOMIC_ACQ_REL);
+    if (slot < 0 || !c || g_game_version != 190) return;
+    uint32_t w = 0;
+    if (!read_guest(GA(EQ_FN), &w, 4) || w != 0xb9401828u) {  // ldr w8, [x1, #0x18]: this build's code
+        LOG("[thor] direct equip: the game code isn't 1.9.0's here\n");
+        return;
+    }
+    uint64_t head = 0, lo = 0, hi = 0, node = 0;
+    if (!pmdm_bounds(&head, &lo, &hi, &node) || slot >= 420) return;
+    uint64_t item = lo + (uint64_t)slot * 0x298ull, inst = lo - 0x98;
+    int32_t type = -1;
+    if (!read_guest(item + 0x18, &type, 4) || type < 0 || type > 3) return;
+    Cpu saved = *c;
+    c->x[0] = inst + 0x28;
+    guest_call(c, GA(EQ_LOCK));
+    c->x[0] = inst, c->x[1] = item, c->x[2] = inst + 0x68;
+    guest_call(c, GA(EQ_FN));
+    c->x[0] = inst + 0x28;
+    guest_call(c, GA(EQ_UNLOCK));
+    *c = saved;
+    LOG("[thor] direct equip: slot %d (type %d)\n", slot, (int)type);
+}
+
 JNIEXPORT jint JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeUseItem(
         JNIEnv *env, jclass cls, jint action, jint param) {
     (void)env; (void)cls;
@@ -968,6 +1006,19 @@ JNIEXPORT jint JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeUseItem
         int cur = (g_game_version == 190) ? read_selected_rune_safe(&owned) : gdt_rune(&owned);
         if (cur < 0 || owned == 0) return 4;
         touch_companion_activate_rune();
+        return 1;
+    }
+
+    if (action == 5) {  // direct equip (experimental): queued for the game's next frame
+        if (param < 0 || param >= 420 || g_game_version != 190) return 4;
+        uint64_t head = 0, lo = 0, hi = 0, node = 0;
+        int32_t type = -1;
+        uint8_t eq = 0;
+        if (!pmdm_bounds(&head, &lo, &hi, &node)) return 4;
+        uint64_t item = lo + (uint64_t)param * 0x298ull;
+        if (!read_guest(item + 0x18, &type, 4) || type < 0 || type > 3 || !read_guest(item + 0x24, &eq, 1)) return 4;
+        if (eq) return 0;
+        __atomic_store_n(&g_equip_req, (int)param, __ATOMIC_RELEASE);
         return 1;
     }
 

@@ -86,6 +86,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
     private static final int USE_ACTIVATE_RUNE = 2;
     private static final int USE_ACTIVE_RUNE_L = 3;
     private static final int USE_EQUIP_SLOT = 4;
+    private static final int USE_EQUIP_DIRECT = 5;  // the game's own equip, no wheel (experimental)
 
     private static native String nativeCompanionState();
     private static native void nativeQuickAction(int action, int value);
@@ -1318,7 +1319,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private ScrollView pageStatus;
         private CompassView compass;
         private TextView statusWorldText, statusGearText, statusRuneText, statusPerfText, statusDriverText, statusDiagText;
-        private TextView sBtn30, sBtn40, sBtn60, sBtnHud, sBtnShadows, sBtnThermal, sBtnDurability;
+        private TextView sBtn30, sBtn40, sBtn60, sBtnHud, sBtnShadows, sBtnThermal, sBtnDurability, sBtnDirectEquip;
         private boolean curNoDurability;
         private TextView cBtn100, cBtn150, cBtn200, cBtn300, cBtnCurve;
         private boolean curShowFps = true, curShadows = true, curThermalCap = true;
@@ -1383,6 +1384,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
             setContentView(rootLayout);
             showPage(activePage);
+            updateDirectEquipToggle();
             refresh();
         }
 
@@ -1857,7 +1859,11 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             LinearLayout gameRow = new LinearLayout(getContext());
             gameRow.setOrientation(LinearLayout.HORIZONTAL);
             sBtnDurability = makeToggle("Weapons never break: Off", () -> safeAction(QA_NO_DURABILITY, curNoDurability ? 0 : 1));
-            addWeighted(gameRow, sBtnDurability);
+            sBtnDirectEquip = makeToggle("Equip: Wheel", () -> {
+                prefs.edit().putBoolean("direct_equip", !prefs.getBoolean("direct_equip", false)).apply();
+                updateDirectEquipToggle();
+            });
+            addWeighted(gameRow, sBtnDurability, sBtnDirectEquip);
             ctrlCard.addView(gameRow, fillWidthMargin(0, 0, 0, dp(10)));
 
             ctrlCard.addView(makeHeader("Camera"), fillWidthMargin(0, 0, 0, dp(6)));
@@ -1882,6 +1888,17 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
 
         // ------------------------------------------------------------------ navigation & command bar
+
+        private void updateDirectEquipToggle() {
+            boolean d = prefs.getBoolean("direct_equip", false);
+            setTextIfChanged(sBtnDirectEquip, d ? "Equip: Direct (test)" : "Equip: Wheel");
+            styleToggle(sBtnDirectEquip, d);
+        }
+
+        /** Equip from the bottom screen: the game's own equip (no wheel) when that's on, else the wheel. */
+        private int equipAction() {
+            return prefs.getBoolean("direct_equip", false) ? USE_EQUIP_DIRECT : USE_EQUIP_SLOT;
+        }
 
         private void openInventory(int cat) {
             showPage(PAGE_INV);
@@ -2210,7 +2227,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             cell.setOnClickListener(v -> {
                 boolean quickEquippable = (it.type == 0 || it.type == 1 || it.type == 2 || it.type == 3);
                 if (selected && quickEquippable && !it.equipped) {
-                    triggerUseItem(USE_EQUIP_SLOT, it.slot, it.name);
+                    triggerUseItem(equipAction(), it.slot, it.name);
                     return;
                 }
                 selectedInvSlot = it.slot;
@@ -2339,7 +2356,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     setAction("Equipped", false, null);
                 } else {
                     setAction((it.type == 1 || it.type == 2) ? "Swap (ZR)" : "Equip", true,
-                            () -> triggerUseItem(USE_EQUIP_SLOT, it.slot, it.name));
+                            () -> triggerUseItem(equipAction(), it.slot, it.name));
                 }
             } else {
                 setAction("", false, null);

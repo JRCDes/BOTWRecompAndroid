@@ -1435,6 +1435,8 @@ static bool scene_loading(uint64_t pinfo) {
     return now - since < SCENE_SETTLE_NS;
 }
 void rt_coop_frame(Cpu *c) {
+    extern void thor_game_frame(Cpu *);  // (runtime/watch_map.c: the bottom screen's direct equip, on this thread)
+    thor_game_frame(c);
     static int init;
     static const char *spawn;
     if (!init) {
