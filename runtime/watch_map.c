@@ -621,6 +621,50 @@ static bool read_stamina_safe(uint64_t info, uint64_t actor, float *now, float *
     return true;
 }
 
+// The sound meter: one object made once (*(0x1e328d8), vtable 0x1d01cb8); +0x70 is the noise level the HUD gauge
+// shows (frame = clamp(value * 0.5) of the gauge, so full at 2.0). Getter 0x7000e7ec90. -1 if unreadable.
+static float read_noise_safe(void) {
+    if (g_game_version != 190) return -1.f;
+    uint64_t obj = 0, vt = 0;
+    float v = 0;
+    if (!read_ptr(R190(0x1e328d8), &obj) || (obj & 7) || !read_guest(obj, &vt, 8) || vt != R190(0x1d01cb8) ||
+        !read_guest(obj + 0x70, &v, 4) || !isfinite(v) || v < 0.f || v > 20.f)
+        return -1.f;
+    return v;
+}
+
+// Sensor-strength finder (test builds): every ~0.25 s, compare the floats in the world-map object around the
+// sensor flags (+0x3000..+0x4800) with the last look and log the ones in 0..1.05 that moved, for an ADB session
+// where the sensor is pointed at a shrine and away. Capped so it can't flood the log.
+static void sensor_finder_tick(void) {
+    static float prev[0x600];
+    static bool have;
+    static uint64_t last_ms;
+    static int lines;
+    if (g_game_version != 190 || lines >= 1500) return;
+    uint64_t now = plat_now_ns() / 1000000ull;
+    if (last_ms && now - last_ms < 250) return;
+    last_ms = now;
+    uint64_t obj = 0, vt = 0;
+    float cur[0x600];
+    if (!read_ptr(R190(0x1e17ef8), &obj) || (obj & 7) || !read_guest(obj, &vt, 8) || vt != R190(0x1cdd6c8) ||
+        !read_guest(obj + 0x3000, cur, sizeof cur)) {
+        have = false;
+        return;
+    }
+    if (have) {
+        for (int i = 0; i < 0x600 && lines < 1500; i++) {
+            float a = prev[i], b = cur[i];
+            if (!isfinite(a) || !isfinite(b) || a == b) continue;
+            if (a < 0.f || a > 1.05f || b < 0.f || b > 1.05f || fabsf(a - b) < 0.01f) continue;
+            LOG("[sensor-find] %llu +0x%x %.3f -> %.3f\n", (unsigned long long)now, 0x3000 + i * 4, a, b);
+            lines++;
+        }
+    }
+    memcpy(prev, cur, sizeof cur);
+    have = true;
+}
+
 // The Sheikah Sensor: in the world-map object (as the reveal mask), +0x38ac on/off and +0x38a8 what it looks for.
 static int read_sensor_safe(int *mode) {
     if (g_game_version != 190) return -1;
@@ -772,13 +816,15 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         if (!read_map_markers_safe(marks, sizeof marks)) snprintf(marks, sizeof marks, "[]");
         if (!read_hearts_safe(info, actor, &life, &life_max, &life_base)) life = life_max = life_base = -1;
     }
-    float temp_c = -999.f, stam = -1.f, stam_max = -1.f;
+    float temp_c = -999.f, stam = -1.f, stam_max = -1.f, noise = -1.f;
     int forecast[5] = {-1, -1, -1, -1, -1}, minutes = -1, sensor = -1, sensor_mode = -1;
     if (in_game && have_world) {
         if (!read_environment_safe(&temp_c, forecast)) temp_c = -999.f, forecast[0] = -1;
         minutes = read_time_minutes_safe();
         if (!read_stamina_safe(info, actor, &stam, &stam_max)) stam = stam_max = -1.f;
         sensor = read_sensor_safe(&sensor_mode);
+        noise = read_noise_safe();
+        sensor_finder_tick();
     }
     int eq_max[4] = {-1, -1, -1, -1};
     for (int i = 0; i < 3; i++)
@@ -810,7 +856,7 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         "\"swordV\":%d,\"bowV\":%d,\"shieldV\":%d,\"arrowsV\":%d,"
         "\"lit\":%d,\"towerSrc\":\"%s\",\"place\":\"%s\",\"diag\":\"%s\","
         "\"swordM\":%d,\"bowM\":%d,\"shieldM\":%d,\"life\":%d,\"lifeMax\":%d,\"lifeBase\":%d,\"marks\":%s,"
-        "\"minutes\":%d,\"tempC\":%.1f,\"fc\":[%d,%d,%d,%d,%d],\"stam\":%.1f,\"stamMax\":%.1f,\"sensor\":%d,\"sensorMode\":%d}",
+        "\"minutes\":%d,\"tempC\":%.1f,\"fc\":[%d,%d,%d,%d,%d],\"stam\":%.1f,\"stamMax\":%.1f,\"sensor\":%d,\"sensorMode\":%d,\"noise\":%.3f}",
         in_game ? "true" : "false", g_game_version, cached_fps, vk_frame_gpu_ms(), gpu_esc,
         g_settings.fps_mode, fps_mode_now(), g_settings.show_fps ? "true" : "false",
         g_settings.shadows ? "true" : "false", g_settings.thermal_cap ? "true" : "false", g_settings.dual_screen,
@@ -822,7 +868,7 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         eq[0], eq[1], eq[2], eq[3], eq_val[0], eq_val[1], eq_val[2], eq_val[3],
         lit, tower_src, place_esc, diag_esc,
         eq_max[0], eq_max[1], eq_max[2], life, life_max, life_base, marks,
-        minutes, temp_c, forecast[0], forecast[1], forecast[2], forecast[3], forecast[4], stam, stam_max, sensor, sensor_mode);
+        minutes, temp_c, forecast[0], forecast[1], forecast[2], forecast[3], forecast[4], stam, stam_max, sensor, sensor_mode, noise);
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -1081,8 +1127,18 @@ void thor_game_frame(Cpu *c) {
     guest_call(c, GA(EQ_FN));
     c->x[0] = inst + 0x28;
     guest_call(c, GA(EQ_UNLOCK));
+    // The pouch now marks it equipped; Link's hands follow only when the game creates the equipment actor from
+    // the item, which is what the pause menu does when it closes: createEquipmentFromItem(item, caller) at
+    // 0x7000e88fb0, with the menu's own caller name (a SafeString at 0x7001e2e7d8). Swords, bows and shields.
+    uint32_t cw = 0;
+    bool created = false;
+    if (type != 2 && read_guest(GA(0x7000e88fb0ull), &cw, 4) && cw == 0xd10103ffu) {  // sub sp, sp, #0x40
+        c->x[0] = item, c->x[1] = R190(0x1e2e7d8);
+        guest_call(c, GA(0x7000e88fb0ull));
+        created = true;
+    }
     *c = saved;
-    LOG("[thor] direct equip: slot %d (type %d)\n", slot, (int)type);
+    LOG("[thor] direct equip: slot %d (type %d)%s\n", slot, (int)type, created ? " + created on Link" : "");
 }
 
 JNIEXPORT jint JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeUseItem(

@@ -996,9 +996,13 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 c.drawRect(bx0, bz0, bx1, bz1, borderPaint);
             }
 
-            // 3) Towers and places
+            // 3) Towers and places (labels: towers and the castle claim space first, then towns; a label that
+            // would overlap one already placed, or the title band at the top, is moved below its icon or skipped)
             float tr = (circular ? 7f : 6.5f) * density;
+            labelBoxes.clear();
+            for (int pass = 0; pass < 2; pass++)
             for (Landmark lm : LANDMARKS) {
+                if ((pass == 0) != (lm.kind == 1 || lm.kind == 2)) continue;
                 float lx = cx + (lm.x - camX) * scale;
                 float lz = cy + (lm.z - camZ) * scale;
                 if (lx < -120 || lx > w + 120 || lz < -80 || lz > h + 80) continue;
@@ -1017,9 +1021,23 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     c.drawCircle(lx, lz, 4.5f * density, townPaint);
                 }
                 if (!circular && ((zoom >= 1.45f && lit) || lm.kind == 1 || lm.kind == 2)) {
-                    float ly = lz - tr - 6f * density;
-                    c.drawText(lm.name, lx, ly, labelShadowPaint);
-                    c.drawText(lm.name, lx, ly, labelPaint);
+                    float tw = labelPaint.measureText(lm.name) * 0.5f + 3f * density;
+                    float th = labelPaint.getTextSize();
+                    float above = lz - tr - 6f * density, below = lz + tr + th + 4f * density;
+                    float top = 40f * density;  // the title pill
+                    float ly = Float.NaN;
+                    for (float cand : new float[] {above, below}) {
+                        tmpBox.set(lx - tw, cand - th, lx + tw, cand + 3f * density);
+                        if (tmpBox.top < top && Math.abs(lx - cx) < w * 0.3f) continue;
+                        boolean hit = false;
+                        for (RectF b : labelBoxes) if (RectF.intersects(b, tmpBox)) { hit = true; break; }
+                        if (!hit) { ly = cand; break; }
+                    }
+                    if (!Float.isNaN(ly)) {
+                        labelBoxes.add(new RectF(lx - tw, ly - th, lx + tw, ly + 3f * density));
+                        c.drawText(lm.name, lx, ly, labelShadowPaint);
+                        c.drawText(lm.name, lx, ly, labelPaint);
+                    }
                 }
             }
 
@@ -1075,6 +1093,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             c.restore();
         }
 
+        private final java.util.ArrayList<RectF> labelBoxes = new java.util.ArrayList<>();
+        private final RectF tmpBox = new RectF();
         private final Paint markFill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint markEdge = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path markPath = new Path();
@@ -1093,11 +1113,19 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             markEdge.setStrokeWidth(2f * density);
             markEdge.setColor(0xE6071019);
             markFill.setStyle(Paint.Style.FILL);
+            float rim = Math.min(w, h) * 0.5f - 26f * density;  // room for the pin head inside the circle
             for (int[] m : ms) {
                 float mx = cx + (m[1] - camX) * scale;
                 float mz = cy + (m[2] - camZ) * scale;
-                if (mx < -30 || mx > w + 30 || mz < -40 || mz > h + 30) continue;
                 int kind = m[0];
+                if (circular) {
+                    float dx = mx - cx, dz = mz - cy, d = (float) Math.hypot(dx, dz);
+                    if (d > rim) {
+                        if (kind < 37 || kind > 41) continue;  // stamps only when in view; pins clamp to the rim
+                        mx = cx + dx / d * rim;
+                        mz = cy + dz / d * rim;
+                    }
+                } else if (mx < -30 || mx > w + 30 || mz < -40 || mz > h + 30) continue;
                 if (kind >= 37 && kind <= 41) {
                     markFill.setColor(PIN_COLORS[kind - 37]);
                     markPath.reset();
@@ -1287,6 +1315,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private GearTile hudWeapon, hudBow, hudShield, hudArrows;
         private TextView hudPlace, hudInfo, hudEnv;
         private StaminaRing hudStamina;
+        private SoundMeter hudSound;
 
         // Map
         private FrameLayout pageMap;
@@ -1484,6 +1513,10 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             envRow.setGravity(Gravity.CENTER_VERTICAL);
             hudStamina = new StaminaRing(getContext());
             envRow.addView(hudStamina, new LinearLayout.LayoutParams(dp(40), dp(40)));
+            hudSound = new SoundMeter(getContext());
+            LinearLayout.LayoutParams sml = new LinearLayout.LayoutParams(dp(54), dp(34));
+            sml.leftMargin = dp(8);
+            envRow.addView(hudSound, sml);
             hudEnv = makeText(15f, P_CREAM);
             hudEnv.setMaxLines(1);
             hudEnv.setEllipsize(TextUtils.TruncateAt.END);
@@ -1635,7 +1668,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private final class StaminaRing extends View {
             private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG), fg = new Paint(Paint.ANTI_ALIAS_FLAG);
             private final RectF box = new RectF();
-            private float now = -1, max = -1;
+            private float now = -1, max = -1, shown = -1;
+            private long lastNs;
 
             StaminaRing(Context c) {
                 super(c);
@@ -1647,6 +1681,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
             void set(float n, float m) {
                 if (n == now && m == max) return;
+                if (shown < 0 || n < 0) shown = n;
                 now = n;
                 max = m;
                 invalidate();
@@ -1660,15 +1695,62 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 box.set(sw, sw, w - sw, w - sw);
                 c.drawOval(box, bg);
                 if (now < 0 || max <= 0) return;
+                long t = System.nanoTime();
+                float dt = lastNs == 0 ? 0.016f : Math.min(0.1f, (t - lastNs) / 1e9f);
+                lastNs = t;
+                shown += (now - shown) * (1f - (float) Math.exp(-dt * 12f));
+                if (Math.abs(now - shown) < 0.5f) shown = now;
+                float v = shown;
                 // The game's base wheel is 1000 points; more wheels come from stamina vessels.
-                float frac = Math.min(1f, now / Math.max(1f, Math.min(max, 1000f)));
-                fg.setColor(now < max * 0.25f ? 0xFFE05A3A : 0xFF7FD957);
+                float frac = Math.min(1f, v / Math.max(1f, Math.min(max, 1000f)));
+                fg.setColor(v < max * 0.25f ? 0xFFE05A3A : 0xFF7FD957);
                 c.drawArc(box, -90f, 360f * frac, false, fg);
-                if (now > 1000f) {
+                if (v > 1000f) {
                     box.inset(sw * 1.1f, sw * 1.1f);
                     fg.setColor(0xFFC8F07A);
-                    c.drawArc(box, -90f, 360f * Math.min(1f, (now - 1000f) / 1000f), false, fg);
+                    c.drawArc(box, -90f, 360f * Math.min(1f, (v - 1000f) / 1000f), false, fg);
                 }
+                if (shown != now && isShown()) postInvalidateDelayed(16);
+                else lastNs = 0;
+            }
+        }
+
+        /** The sound meter: bars that fill with how much noise Link makes (the game's own gauge is full at 2.0). */
+        private final class SoundMeter extends View {
+            private final Paint on = new Paint(Paint.ANTI_ALIAS_FLAG), off = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private float target = -1, shown = 0;
+            private long lastNs;
+
+            SoundMeter(Context c) {
+                super(c);
+                off.setColor(0x33FFFFFF);
+            }
+
+            void set(float v) {
+                if (v == target) return;
+                target = v;
+                invalidate();
+            }
+
+            @Override
+            protected void onDraw(Canvas c) {
+                long t = System.nanoTime();
+                float dt = lastNs == 0 ? 0.016f : Math.min(0.1f, (t - lastNs) / 1e9f);
+                lastNs = t;
+                float goal = target < 0 ? 0f : Math.max(0f, Math.min(1f, target * 0.5f));
+                shown += (goal - shown) * (1f - (float) Math.exp(-dt * 14f));
+                if (Math.abs(goal - shown) < 0.004f) shown = goal;
+                int n = 9;
+                float w = getWidth(), h = getHeight(), gap = w * 0.03f, bw = (w - gap * (n - 1)) / n;
+                for (int i = 0; i < n; i++) {
+                    float bh = h * (0.25f + 0.75f * (1f - Math.abs(i - (n - 1) / 2f) / ((n - 1) / 2f)));
+                    float x = i * (bw + gap), y = (h - bh) / 2f;
+                    boolean lit = target >= 0 && shown * n > i + 0.05f;
+                    on.setColor(shown > 0.8f ? 0xFFFFB347 : 0xFF7FE0FF);
+                    c.drawRoundRect(x, y, x + bw, y + bh, bw / 2f, bw / 2f, lit ? on : off);
+                }
+                if (shown != goal && isShown()) postInvalidateDelayed(16);
+                else lastNs = 0;
             }
         }
 
@@ -1784,13 +1866,19 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             mapView.setOnModeChanged(this::updateMapFollowButton);
             wrap.addView(mapView, matchParent());
 
-            mapTitle = makeText(22f, 0xFF7FC4FF);
+            mapTitle = makeText(17f, 0xFF7FC4FF);
             mapTitle.setTypeface(faceItalic);
-            mapTitle.setShadowLayer(dp(3), 0, 0, 0xFF000000);
             mapTitle.setGravity(Gravity.CENTER);
+            mapTitle.setPadding(dp(12), dp(3), dp(12), dp(4));
+            GradientDrawable titleBg = new GradientDrawable();
+            titleBg.setColor(0xE60B1016);
+            titleBg.setStroke(dp(1), 0x667FC4FF);
+            titleBg.setCornerRadius(dp(14));
+            mapTitle.setBackground(titleBg);
             FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
-            tlp.topMargin = dp(8);
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            tlp.topMargin = dp(6);
             wrap.addView(mapTitle, tlp);
             return wrap;
         }
@@ -2587,6 +2675,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 hudMap.reprobeIfNeeded();
                 hudHearts.set(st.optInt("life", -1), st.optInt("lifeMax", -1), st.optInt("lifeBase", -1));
                 hudStamina.set((float) st.optDouble("stam", -1), (float) st.optDouble("stamMax", -1));
+                hudSound.set((float) st.optDouble("noise", -1));
                 setTextIfChanged(hudEnv, envLine(st));
                 updateMapFollowButton();
 

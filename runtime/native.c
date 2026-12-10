@@ -577,7 +577,7 @@ static int fix_durability_arg(Cpu *c) { c->x[1] = rt_durability_life_arg(c->x[0]
 // their own chain - what direct equip and the bottom screen's eating need to call.
 void rt_chain_probe(const char *what, Cpu *c) {
     static int lines;
-    if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) >= 600) return;
+    if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) >= 2000) return;
     uint64_t chain[7] = {c->x[30]};
     int n = 1;
     uint64_t fp = c->x[29];
@@ -595,6 +595,14 @@ void rt_chain_probe(const char *what, Cpu *c) {
         int i = 0;
         for (; i < 47 && s[i] >= 0x20 && s[i] < 0x7f; i++) name[i] = s[i];
         name[i ? i : 1] = 0;
+    }
+    if (name[0] == '-' && self >= GUEST_LO && self + 0x80 <= GUEST_HI && !(self & 7)) {
+        // (create equip: x0 is the pouch item itself)
+        const char *s = (const char *)(uintptr_t)(self + 0x3c);
+        int i = 0;
+        for (; i < 47 && s[i] >= 0x20 && s[i] < 0x7f; i++) name[i] = s[i];
+        if (i >= 4) name[i] = 0;
+        else name[0] = '-', name[1] = 0;
     }
     char text[200];
     int o = 0;

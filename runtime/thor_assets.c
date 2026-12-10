@@ -663,7 +663,10 @@ bool thor_decode_tower_regions(int dim, int **out_grid) {
     }
     free(dec_pack);
     free(pack_buf);
-    if (!grid) return false;
+    if (!grid) {
+        LOG("[thor] tower regions: MapTower.beco not read (towers can't be told lit/unlit on the map)\n");
+        return false;
+    }
     cache_write_argb(key, dim, dim, (const uint32_t *)grid);
     *out_grid = grid;
     return true;
@@ -749,6 +752,14 @@ bool thor_decode_map_tile_reveal(int col, int row, int max_dim, int reveal, int 
     if (reveal < 0 || tmask <= 0) return thor_decode_map_tile(col, row, max_dim, out_w, out_h, out_argb);
     int bits = reveal & tmask;
     if (bits == tmask) return thor_decode_map_tile(col, row, max_dim, out_w, out_h, out_argb);
+    if (bits == 0) {
+        // None of this tile's tower regions is revealed: the game shows nothing there (it has no _0 variant), so
+        // hand back an empty tile instead of failing over to the fully revealed art.
+        *out_argb = (uint32_t *)calloc(1, sizeof(uint32_t));
+        if (!*out_argb) return false;
+        *out_w = *out_h = 1;
+        return true;
+    }
 
     *out_w = *out_h = 0;
     *out_argb = NULL;

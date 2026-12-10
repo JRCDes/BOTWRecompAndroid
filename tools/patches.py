@@ -348,6 +348,25 @@ PATCHES_190[0x7000d9f110] = _eat_probe('count C', 0xaa0003f5, 21)
 PATCHES_190[0x7000d93168] = _equip_probe
 
 
+def _pouch_save_probe(gen, a):
+    # 0x7000d93568 runs after every pouch change (remove, use, equip...), a leaf: x30 is its caller. Eating shows up here.
+    assert _w(gen, a) == 0xaa1f03e8, hex(_w(gen, a))  # mov x8, xzr
+    return ('{ extern void rt_chain_probe(const char *, Cpu *); rt_chain_probe("pouch save", c); c->x[8] = 0; }'
+            f'  /* {a:#x}: mov x8, xzr (chain probe; tools/patches.py) */')
+
+
+def _create_equip_probe(gen, a):
+    # 0x7000e88fb0(item, caller) creates a piece of Link's equipment from a pouch item (createEquipmentFromItem).
+    assert _w(gen, a) == 0x910043fd, hex(_w(gen, a))  # add x29, sp, #0x10
+    return ('{ extern void rt_chain_probe(const char *, Cpu *); rt_chain_probe("create equip", c); '
+            'c->x[29] = c->sp + 0x10ull; }'
+            f'  /* {a:#x}: add x29, sp, #0x10 (chain probe; tools/patches.py) */')
+
+
+PATCHES_190[0x7000d93574] = _pouch_save_probe
+PATCHES_190[0x7000e88fc0] = _create_equip_probe
+
+
 def patches_for(build_id):
     """The patches for a module, by its build id (sdk and anything unknown: none)."""
     return {BUILD_1_0_0: PATCHES, BUILD_1_6_0: PATCHES_160, BUILD_1_8_2: PATCHES_182, BUILD_1_9_0: PATCHES_190}.get(build_id[:32], {})
