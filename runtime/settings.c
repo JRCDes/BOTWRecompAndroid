@@ -48,6 +48,7 @@ Settings g_settings = {
     .cam_stick_curve = 0,
     .shadows = true,
     .no_durability = false,
+    .gyro_fine = 1,
     .coop_port = 47000,
 #ifdef __ANDROID__
     .show_fps = true,  // (the performance overlay, ui/perf_overlay.mm: on until turned off in the menu)
@@ -320,6 +321,7 @@ void settings_reset_defaults(void) {
     g_settings.antialias = d->antialias;
     g_settings.shadows = d->shadows;
     g_settings.no_durability = d->no_durability;
+    g_settings.gyro_fine = d->gyro_fine;
     g_settings.volume = d->volume;
     g_settings.music_volume = d->music_volume;
     g_settings.effects_volume = d->effects_volume;
@@ -504,6 +506,7 @@ void settings_load(void) {
         else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "fxaa") ? AA_FXAA : AA_SMAA;
         else if (!strcmp(key, "shadows")) g_settings.shadows = atoi(val) != 0;
         else if (!strcmp(key, "no_durability")) g_settings.no_durability = atoi(val) != 0;
+        else if (!strcmp(key, "gyro_fine")) { int v = atoi(val); g_settings.gyro_fine = v < 0 ? 0 : v > 2 ? 2 : v; }
         else if (!strcmp(key, "language")) {  // ("auto" or one of the game's codes; anything else: auto)
             g_settings.language = LANG_AUTO;
             const char *v = !strcmp(val, "zh-CN") ? "zh-Hans" : !strcmp(val, "zh-TW") ? "zh-Hant" : val;  // (saved before #15)
@@ -623,6 +626,7 @@ static void settings_save_locked(void) {
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);
     fprintf(f, "no_durability = %d\n", g_settings.no_durability ? 1 : 0);
+    fprintf(f, "gyro_fine = %d\n", g_settings.gyro_fine);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
     else if (g_settings.res_mode == RES_Q25) fprintf(f, "resolution = 25%%\n");

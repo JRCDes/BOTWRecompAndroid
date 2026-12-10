@@ -81,6 +81,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
     private static final int QA_CAM_CURVE = 7;
     private static final int QA_GAME_PAUSE = 8;
     private static final int QA_NO_DURABILITY = 9;
+    private static final int QA_GYRO_FINE = 10;
 
     private static final int USE_SELECT_RUNE = 1;
     private static final int USE_ACTIVATE_RUNE = 2;
@@ -97,6 +98,11 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
     private static native int[] nativeItemIcon(String actor);
     private static native String nativeInventoryState();
     private static native int nativeUseItem(int action, int param);
+    private static native String[] nativeAmiiboNames();
+    private static native int nativeAmiiboState();
+    private static native void nativeAmiiboTouch(int index);  // -1 lifts the figure
+    private static native float[] nativeMapMarkers();       // [x, z, kind, state] per place marker
+    private static native String[] nativeMapMarkerNames();
 
     private final BOTWRecompAndroidActivity activity;
     private final DisplayManager displayManager;
@@ -1041,6 +1047,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 }
             }
 
+            if (inGame && worldReady) drawPlaces(c, w, h, cx, cy, scale);
             if (inGame && worldReady) drawMarks(c, w, h, cx, cy, scale);
 
             if (!inGame || !worldReady) {
@@ -1091,6 +1098,106 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             c.drawPath(playerPath, playerOutlinePaint);
             c.drawPath(playerPath, playerPaint);
             c.restore();
+        }
+
+        // The game's place markers: [x, z, kind, state] (kind 1 shrine, 2 stable, 3 shop, 4 town, 5 other; state -1
+        // unknown, 0 not found yet, 1 found, 2 shrine completed)
+        private float[] places;
+        private String[] placeNames;
+        private boolean showAllPlaces;
+        private final Paint placeFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint placeEdge = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path placePath = new Path();
+
+        void setPlaces(float[] data, String[] names) {
+            if (java.util.Arrays.equals(data, places) && names == placeNames) return;
+            places = data;
+            placeNames = names;
+            invalidate();
+        }
+
+        void setShowAllPlaces(boolean all) {
+            if (showAllPlaces == all) return;
+            showAllPlaces = all;
+            invalidate();
+        }
+
+        private void drawPlaces(Canvas c, float w, float h, float cx, float cy, float scale) {
+            float[] p = places;
+            if (p == null) return;
+            boolean field = "MainField".equals(mapName) || mapName.isEmpty();
+            if (!field) return;
+            float s = density * (circular ? 1.1f : 1f);
+            placeEdge.setStyle(Paint.Style.STROKE);
+            placeEdge.setStrokeWidth(1.5f * density);
+            placeEdge.setColor(0xE6071019);
+            placeFill.setStyle(Paint.Style.FILL);
+            String[] names = placeNames;
+            for (int i = 0; i + 3 < p.length; i += 4) {
+                int kind = (int) p[i + 2], st = (int) p[i + 3];
+                if (kind == 4) continue;  // towns: the landmark labels already show them
+                if (kind == 5 && (circular || zoom < 2.2f)) continue;
+                if (st == 0 && !showAllPlaces) continue;
+                float px = cx + (p[i] - camX) * scale, pz = cy + (p[i + 1] - camZ) * scale;
+                if (px < -20 || px > w + 20 || pz < -20 || pz > h + 20) continue;
+                int alpha = st == 0 ? 0x80000000 : 0xFF000000;
+                float r;
+                switch (kind) {
+                    case 1: {  // shrine: orange, blue once completed
+                        r = 5f * s;
+                        placeFill.setColor(alpha | (st == 2 ? 0x39C6FF : 0xFF8A3D));
+                        c.drawRoundRect(px - r, pz - r, px + r, pz + r, r * 0.35f, r * 0.35f, placeFill);
+                        c.drawRoundRect(px - r, pz - r, px + r, pz + r, r * 0.35f, r * 0.35f, placeEdge);
+                        placeFill.setColor(0xFF101820);
+                        c.drawCircle(px, pz, r * 0.38f, placeFill);
+                        break;
+                    }
+                    case 2: {  // stable: a little roofed house
+                        r = 5.5f * s;
+                        placeFill.setColor(alpha | 0xD9A45B);
+                        placePath.reset();
+                        placePath.moveTo(px, pz - r);
+                        placePath.lineTo(px + r, pz - r * 0.1f);
+                        placePath.lineTo(px + r * 0.7f, pz - r * 0.1f);
+                        placePath.lineTo(px + r * 0.7f, pz + r * 0.8f);
+                        placePath.lineTo(px - r * 0.7f, pz + r * 0.8f);
+                        placePath.lineTo(px - r * 0.7f, pz - r * 0.1f);
+                        placePath.lineTo(px - r, pz - r * 0.1f);
+                        placePath.close();
+                        c.drawPath(placePath, placeFill);
+                        c.drawPath(placePath, placeEdge);
+                        break;
+                    }
+                    case 3:  // shop / inn: a gold coin
+                        r = 4.2f * s;
+                        placeFill.setColor(alpha | 0xF5C542);
+                        c.drawCircle(px, pz, r, placeFill);
+                        c.drawCircle(px, pz, r, placeEdge);
+                        break;
+                    default:
+                        r = 2.5f * s;
+                        placeFill.setColor(alpha | 0xB8C8D8);
+                        c.drawCircle(px, pz, r, placeFill);
+                        break;
+                }
+                // Names on the full map only, once zoomed in, and only where they don't collide
+                if (!circular && names != null && i / 4 < names.length && st != 0
+                        && ((kind == 1 && zoom >= 3.0f) || ((kind == 2 || kind == 3) && zoom >= 2.0f))) {
+                    String nm = names[i / 4];
+                    if (nm != null && !nm.isEmpty()) {
+                        float tw = labelPaint.measureText(nm) * 0.5f + 3f * density, th = labelPaint.getTextSize();
+                        float ly = pz - r - 4f * density;
+                        tmpBox.set(px - tw, ly - th, px + tw, ly + 3f * density);
+                        boolean hit = false;
+                        for (RectF b : labelBoxes) if (RectF.intersects(b, tmpBox)) { hit = true; break; }
+                        if (!hit) {
+                            labelBoxes.add(new RectF(tmpBox));
+                            c.drawText(nm, px, ly, labelShadowPaint);
+                            c.drawText(nm, px, ly, labelPaint);
+                        }
+                    }
+                }
+            }
         }
 
         private final java.util.ArrayList<RectF> labelBoxes = new java.util.ArrayList<>();
@@ -1270,7 +1377,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private static final String PREFS = "botwrecomp_thor_slate_v3";
         private static final String KEY_PAGE = "active_page";
         private static final String[] INV_CATS = {"Weapons", "Bows", "Shields", "Armor", "Materials", "Food", "Key Items"};
-        private static final int PAGE_HOME = 0, PAGE_MAP = 1, PAGE_INV = 2, PAGE_STATUS = 3, PAGE_HUD = 4;
+        private static final int PAGE_HOME = 0, PAGE_MAP = 1, PAGE_INV = 2, PAGE_STATUS = 3, PAGE_HUD = 4, PAGE_AMIIBO = 5;
 
         // Eden-style panel palette: near-black panels, warm cream italic type, blue selection bars.
         private static final int P_BG = 0xFF0B0E12;
@@ -1310,6 +1417,10 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
 
         // HUD page: everything the in-game HUD shows, on this screen
         private LinearLayout pageHud;
+        private LinearLayout pageAmiibo;
+        private TextView amiiboHint;
+        private int amiiboState = -1;
+        private final java.util.ArrayList<TextView> amiiboButtons = new java.util.ArrayList<>();
         private HeartsView hudHearts;
         private SheikahMapView hudMap;
         private GearTile hudWeapon, hudBow, hudShield, hudArrows;
@@ -1351,6 +1462,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private TextView statusWorldText, statusGearText, statusRuneText, statusPerfText, statusDriverText, statusDiagText;
         private TextView sBtn30, sBtn40, sBtn60, sBtnHud, sBtnShadows, sBtnThermal, sBtnDurability, sBtnDirectEquip;
         private boolean curNoDurability;
+        private int curGyroFine = 1;
+        private TextView sBtnGyroFine;
         private TextView cBtn100, cBtn150, cBtn200, cBtn300, cBtnCurve;
         private boolean curShowFps = true, curShadows = true, curThermalCap = true;
         private int curCamCurve;
@@ -1359,7 +1472,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             super(outerContext, display);
             this.onDisableDual = onDisableDual;
             this.prefs = outerContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            this.activePage = Math.max(0, Math.min(4, prefs.getInt(KEY_PAGE, PAGE_HOME)));
+            this.activePage = Math.max(0, Math.min(5, prefs.getInt(KEY_PAGE, PAGE_HOME)));
         }
 
         private int dp(float v) {
@@ -1394,6 +1507,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             pageHost.addView(pageStatus, matchParent());
             pageHud = buildHudPage();
             pageHost.addView(pageHud, matchParent());
+            pageAmiibo = buildAmiiboPage();
+            pageHost.addView(pageAmiibo, matchParent());
             rootLayout.addView(pageHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
             cmdBar = new LinearLayout(getContext());
@@ -1497,6 +1612,59 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             page.addView(center, clp);
             page.addView(right, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.85f));
             return page;
+        }
+
+        /** amiibo: the same virtual reader as the overlay menu. Tap a figure while the game looks for one. */
+        private LinearLayout buildAmiiboPage() {
+            LinearLayout page = new LinearLayout(getContext());
+            page.setOrientation(LinearLayout.VERTICAL);
+            amiiboHint = makeText(16f, P_CREAM);
+            amiiboHint.setTypeface(faceItalic);
+            amiiboHint.setGravity(Gravity.CENTER);
+            amiiboHint.setMaxLines(2);
+            page.addView(amiiboHint, fillWidthMargin(0, dp(2), 0, dp(8)));
+            android.widget.ScrollView scroll = new android.widget.ScrollView(getContext());
+            LinearLayout list = new LinearLayout(getContext());
+            list.setOrientation(LinearLayout.VERTICAL);
+            String[] names = null;
+            try { names = nativeAmiiboNames(); } catch (Throwable ignored) { }
+            if (names != null) {
+                for (int i = 0; i < names.length; i += 2) {
+                    LinearLayout row = new LinearLayout(getContext());
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    for (int j = i; j < Math.min(i + 2, names.length); j++) {
+                        final int idx = j;
+                        TextView b = makeToggle(names[j], () -> {
+                            try { nativeAmiiboTouch(idx); } catch (Throwable ignored) { }
+                            updateAmiibo(true);
+                        });
+                        amiiboButtons.add(b);
+                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        if (j > i) lp.setMarginStart(dp(6));
+                        row.addView(b, lp);
+                    }
+                    if (row.getChildCount() == 1) row.addView(new View(getContext()), new LinearLayout.LayoutParams(0, 1, 1f));
+                    list.addView(row, fillWidthMargin(0, 0, 0, dp(6)));
+                }
+            }
+            scroll.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            return page;
+        }
+
+        private void updateAmiibo(boolean force) {
+            if (amiiboHint == null) return;
+            int st = 0;
+            try { st = nativeAmiiboState(); } catch (Throwable ignored) { }
+            if (!force && st == amiiboState) return;
+            amiiboState = st;
+            setTextIfChanged(amiiboHint, st == 1 ? "The game is looking for an amiibo: tap one to touch it."
+                    : st == 2 ? "An amiibo is on the reader. Lift it to use another."
+                    : "Take out the amiibo rune and place it, then tap a figure here. Each gives items once a day.");
+            for (TextView b : amiiboButtons) {
+                b.setEnabled(st == 1);
+                b.setAlpha(st == 1 ? 1f : 0.45f);
+            }
         }
 
         /** Everything the in-game HUD shows: hearts, minimap with pins, equipped gear, rune, place and towers. */
@@ -2041,7 +2209,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 prefs.edit().putBoolean("direct_equip", !prefs.getBoolean("direct_equip", false)).apply();
                 updateDirectEquipToggle();
             });
-            addWeighted(gameRow, sBtnDurability, sBtnDirectEquip);
+            sBtnGyroFine = makeToggle("Gyro: Balanced", () -> safeAction(QA_GYRO_FINE, (curGyroFine + 1) % 3));
+            addWeighted(gameRow, sBtnDurability, sBtnDirectEquip, sBtnGyroFine);
             ctrlCard.addView(gameRow, fillWidthMargin(0, 0, 0, dp(10)));
 
             ctrlCard.addView(makeHeader("Camera"), fillWidthMargin(0, 0, 0, dp(6)));
@@ -2091,6 +2260,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             pageInv.setVisibility(idx == PAGE_INV ? View.VISIBLE : View.GONE);
             pageStatus.setVisibility(idx == PAGE_STATUS ? View.VISIBLE : View.GONE);
             pageHud.setVisibility(idx == PAGE_HUD ? View.VISIBLE : View.GONE);
+            pageAmiibo.setVisibility(idx == PAGE_AMIIBO ? View.VISIBLE : View.GONE);
+            if (idx == PAGE_AMIIBO) updateAmiibo(true);
             if (idx == PAGE_HUD && hudMap != null) hudMap.invalidate();
             buildCommandBar();
             if (idx == PAGE_MAP && mapView != null) {
@@ -2109,7 +2280,15 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     addCmd(makeCmdButton("Inventory", () -> openInventory(activeInvCat)), 1f);
                     addCmd(makeCmdButton("Map", () -> showPage(PAGE_MAP)), 1f);
                     addCmd(makeCmdButton("HUD", () -> showPage(PAGE_HUD)), 1f);
+                    addCmd(makeCmdButton("amiibo", () -> showPage(PAGE_AMIIBO)), 1f);
                     addCmd(makeCmdButton("Status", () -> showPage(PAGE_STATUS)), 1f);
+                    break;
+                case PAGE_AMIIBO:
+                    addCmd(makeCmdButton("Back", () -> showPage(PAGE_HOME)), 1f);
+                    addCmd(makeCmdButton("Lift amiibo", () -> {
+                        try { nativeAmiiboTouch(-1); } catch (Throwable ignored) { }
+                        updateAmiibo(true);
+                    }), 1f);
                     break;
                 case PAGE_HUD:
                     addCmd(makeCmdButton("Back", () -> showPage(PAGE_HOME)), 1f);
@@ -2118,18 +2297,21 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                     break;
                 case PAGE_MAP: {
                     addCmd(makeCmdButton("Back", () -> showPage(PAGE_HOME)), 1f);
-                    TextView hint = makeText(13f, 0xFFB8C8D8);
-                    hint.setTypeface(faceItalic);
-                    hint.setGravity(Gravity.CENTER);
-                    hint.setMaxLines(2);
-                    hint.setText("Pinch to zoom · Drag to pan");
-                    hint.setAutoSizeTextTypeUniformWithConfiguration(9, 14, 1, TypedValue.COMPLEX_UNIT_SP);
-                    addCmd(hint, 1.2f);
                     addCmd(makeCmdButton("−", () -> mapView.adjustZoom(0.75f)), 0.5f);
                     addCmd(makeCmdButton("+", () -> mapView.adjustZoom(1.33f)), 0.5f);
                     mapBtnFollow = makeCmdButton("Follow", () -> mapView.recenter());
                     addCmd(mapBtnFollow, 1f);
                     updateMapFollowButton();
+                    final TextView allBtn = makeCmdButton(prefs.getBoolean("places_all", false) ? "All places" : "Found places", null);
+                    allBtn.setOnClickListener(v -> {
+                        boolean all = !prefs.getBoolean("places_all", false);
+                        prefs.edit().putBoolean("places_all", all).apply();
+                        allBtn.setText(all ? "All places" : "Found places");
+                        mapView.setShowAllPlaces(all);
+                        miniMap.setShowAllPlaces(all);
+                        hudMap.setShowAllPlaces(all);
+                    });
+                    addCmd(allBtn, 1.1f);
                     break;
                 }
                 case PAGE_INV:
@@ -2607,12 +2789,32 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             try {
                 stateExec.execute(() -> {
                     String raw = null;
+                    float[] mk = null;
+                    String[] mkNames = null;
                     try {
                         if (!presStopped) raw = nativeCompanionState();
+                        long now = android.os.SystemClock.uptimeMillis();
+                        if (!presStopped && now - lastMarkersMs > 3000) {
+                            lastMarkersMs = now;
+                            mk = nativeMapMarkers();
+                            if (mk != null && markerNames == null) mkNames = nativeMapMarkerNames();
+                        }
                     } catch (Throwable ignored) { }
                     final String result = raw;
+                    final float[] fmk = mk;
+                    final String[] fnames = mkNames;
                     ui.post(() -> {
                         stateInFlight = false;
+                        if (fnames != null) markerNames = fnames;
+                        if (fmk != null && !presStopped) {
+                            boolean all = prefs != null && prefs.getBoolean("places_all", false);
+                            mapView.setShowAllPlaces(all);
+                            miniMap.setShowAllPlaces(all);
+                            hudMap.setShowAllPlaces(all);
+                            mapView.setPlaces(fmk, markerNames);
+                            miniMap.setPlaces(fmk, markerNames);
+                            hudMap.setPlaces(fmk, markerNames);
+                        }
                         if (!presStopped && result != null) applyState(result);
                     });
                 });
@@ -2620,6 +2822,9 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 stateInFlight = false;
             }
         }
+
+        private volatile long lastMarkersMs;
+        private String[] markerNames;
 
         private void applyState(String raw) {
             try {
@@ -2640,6 +2845,9 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 curNoDurability = st.optBoolean("noDurability", false);
                 setTextIfChanged(sBtnDurability, curNoDurability ? "Weapons never break: On" : "Weapons never break: Off");
                 styleToggle(sBtnDurability, curNoDurability);
+                curGyroFine = st.optInt("gyroFine", 1);
+                setTextIfChanged(sBtnGyroFine, curGyroFine == 0 ? "Gyro: Steady" : curGyroFine == 2 ? "Gyro: Fine" : "Gyro: Balanced");
+                styleToggle(sBtnGyroFine, curGyroFine != 1);
                 if (st.optInt("dualScreen", -1) == 0 && onDisableDual != null) {
                     onDisableDual.run();
                     return;
@@ -2676,6 +2884,7 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 hudHearts.set(st.optInt("life", -1), st.optInt("lifeMax", -1), st.optInt("lifeBase", -1));
                 hudStamina.set((float) st.optDouble("stam", -1), (float) st.optDouble("stamMax", -1));
                 hudSound.set((float) st.optDouble("noise", -1));
+                if (activePage == PAGE_AMIIBO) updateAmiibo(false);
                 setTextIfChanged(hudEnv, envLine(st));
                 updateMapFollowButton();
 

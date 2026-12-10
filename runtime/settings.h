@@ -36,6 +36,7 @@ typedef struct {
                          // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
+    int gyro_fine;        // small gyro movements: 0 steady (more filtering), 1 balanced, 2 fine (least) (hle/motion.c)
     bool no_durability;  // weapons, bows and shields never lose durability (1.9.0: native.c rt_durability_life_arg)
     bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
                          // work; vulkan/exec.c)

@@ -162,8 +162,14 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Log.e(TAG, "setup: " + e);
         }
         self = this;
-        setShowWhenLocked(true);
-        setTurnScreenOn(true);
+        // Over the lock screen only when there is no passcode: with one, closing the lid and opening it again left the
+        // game covering the unlock screen (Home then tried the hidden lock screen, and the Thor's second display
+        // mirrored the top one until a reboot). With a passcode Android's own unlock comes first; the game keeps
+        // running behind it.
+        android.app.KeyguardManager km = (android.app.KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        boolean secure = km != null && km.isDeviceSecure();
+        setShowWhenLocked(!secure);
+        setTurnScreenOn(!secure);
         super.onCreate(state);
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on

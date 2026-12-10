@@ -39,6 +39,16 @@ bool thor_lookup_place_name(const char *label, char *out, size_t out_cap);
 // A weapon's, bow's or shield's durability when new (ActorInfo generalLife), or -1 when unknown.
 int thor_item_max_life(const char *actor);
 
+typedef struct {
+    float x, z;
+    int kind;              // 1 shrine, 2 stable, 3 shop / inn, 4 town, 5 other
+    uint32_t flag_hash;    // the SaveFlag (discovered), 0 if none
+    uint32_t clear_hash;   // shrines: Clear_<MessageID>
+    char msg[48];          // MessageID (the place name's label)
+    char icon[32];
+} ThorMarker;
+int thor_map_markers(const ThorMarker **out);  // the world map's place markers (Map/MainField/Static.smubin)
+
 // Short description of which game files the companion reads (last path parts only).
 void thor_rom_source(char *out, size_t cap);
 

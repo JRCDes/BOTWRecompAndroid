@@ -535,12 +535,25 @@ static bool read_map_markers_safe(char *out, size_t cap) {
 
 // Hearts in quarter-heart units: current (actor+0x848), maximum including temporary yellow hearts (actor+0x1868) and
 // the red containers (PlayerInfo+0xA0). Read only; anything implausible returns false.
+// PlayerInfo+0xA0 is mMaxHeartValue, a FLOAT of quarter hearts (the public decompilation's PlayerInfo: it sits right
+// before mStaminaCurrentMax / mStaminaMax at +0xA4 / +0xA8). It used to be read as an int, so the check always failed
+// and the HUD page said "unavailable". If the actor's own maximum doesn't fit, the containers stand in for it.
 static bool read_hearts_safe(uint64_t info, uint64_t actor, int *life, int *max_life, int *base) {
-    int32_t l = 0, m = 0, b = 0;
+    int32_t l = 0, m = 0;
+    float bf = 0;
     if (!info || !actor || !read_guest(actor + 0x848, &l, 4) || !read_guest(actor + 0x1868, &m, 4) ||
-        !read_guest(info + 0xA0, &b, 4))
+        !read_guest(info + 0xA0, &bf, 4))
         return false;
-    if (b <= 0 || b % 4 || b > 120 || m < b || m > b + 120 || l < 0 || l > m) return false;
+    int b = isfinite(bf) ? (int)lrintf(bf) : -1;
+    static int32_t last_l = -9, last_m = -9, last_b = -9;
+    if (l != last_l || m != last_m || b != last_b) {
+        static int lines;
+        if (lines++ < 60) LOG("[thor] hearts raw: life=%d actorMax=%d containers=%.2f\n", l, m, bf);
+        last_l = l, last_m = m, last_b = b;
+    }
+    if (b <= 0 || b > 120) return false;
+    if (m < b || m > b + 120) m = b;
+    if (l < 0 || l > m) return false;
     *life = l, *max_life = m, *base = b;
     return true;
 }
@@ -856,7 +869,7 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         "\"swordV\":%d,\"bowV\":%d,\"shieldV\":%d,\"arrowsV\":%d,"
         "\"lit\":%d,\"towerSrc\":\"%s\",\"place\":\"%s\",\"diag\":\"%s\","
         "\"swordM\":%d,\"bowM\":%d,\"shieldM\":%d,\"life\":%d,\"lifeMax\":%d,\"lifeBase\":%d,\"marks\":%s,"
-        "\"minutes\":%d,\"tempC\":%.1f,\"fc\":[%d,%d,%d,%d,%d],\"stam\":%.1f,\"stamMax\":%.1f,\"sensor\":%d,\"sensorMode\":%d,\"noise\":%.3f}",
+        "\"minutes\":%d,\"tempC\":%.1f,\"fc\":[%d,%d,%d,%d,%d],\"stam\":%.1f,\"stamMax\":%.1f,\"sensor\":%d,\"sensorMode\":%d,\"noise\":%.3f,\"gyroFine\":%d}",
         in_game ? "true" : "false", g_game_version, cached_fps, vk_frame_gpu_ms(), gpu_esc,
         g_settings.fps_mode, fps_mode_now(), g_settings.show_fps ? "true" : "false",
         g_settings.shadows ? "true" : "false", g_settings.thermal_cap ? "true" : "false", g_settings.dual_screen,
@@ -868,7 +881,7 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         eq[0], eq[1], eq[2], eq[3], eq_val[0], eq_val[1], eq_val[2], eq_val[3],
         lit, tower_src, place_esc, diag_esc,
         eq_max[0], eq_max[1], eq_max[2], life, life_max, life_base, marks,
-        minutes, temp_c, forecast[0], forecast[1], forecast[2], forecast[3], forecast[4], stam, stam_max, sensor, sensor_mode, noise);
+        minutes, temp_c, forecast[0], forecast[1], forecast[2], forecast[3], forecast[4], stam, stam_max, sensor, sensor_mode, noise, g_settings.gyro_fine);
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -913,6 +926,12 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeQuickAc
     case 9:
         g_settings.no_durability = value != 0;
         settings_save();
+        break;
+    case 10:
+        if (value >= 0 && value <= 2) {
+            g_settings.gyro_fine = value;
+            settings_save();
+        }
         break;
     case 8: {
         extern volatile int g_inject_plus;
@@ -1224,3 +1243,123 @@ JNIEXPORT jint JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeUseItem
     return 4;
 }
 #endif
+
+// ---- amiibo on the bottom screen (services/nfp.c: the same virtual reader as the overlay menu's Controls > amiibo)
+int nfp_amiibo_count(void);
+const char *nfp_amiibo_name(int i);
+int nfp_reader_state(void);
+void nfp_touch(int i);
+void nfp_lift(void);
+
+JNIEXPORT jobjectArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeAmiiboNames(JNIEnv *env, jclass cls) {
+    (void)cls;
+    int n = nfp_amiibo_count();
+    jclass str = (*env)->FindClass(env, "java/lang/String");
+    if (!str || n <= 0) return NULL;
+    jobjectArray arr = (*env)->NewObjectArray(env, n, str, NULL);
+    for (int i = 0; arr && i < n; i++) {
+        jstring s = (*env)->NewStringUTF(env, nfp_amiibo_name(i));
+        (*env)->SetObjectArrayElement(env, arr, i, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    return arr;
+}
+
+// 0 the game isn't using amiibo, 1 looking for one (the rune is out and placed), 2 a figure is on the reader
+JNIEXPORT jint JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeAmiiboState(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return nfp_reader_state();
+}
+
+JNIEXPORT void JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeAmiiboTouch(JNIEnv *env, jclass cls, jint i) {
+    (void)env; (void)cls;
+    if (i < 0) nfp_lift();
+    else nfp_touch((int)i);
+}
+
+// ---- map markers (thor_assets.c: Static.smubin's LocationMarker) with their discovered / completed state
+// Game-data bool flags: the same bank as the time flag (game data root *(0x1e3b188) +0xbe0 -> holder -> bank); the
+// bank's flag arrays are sead::PtrArrays in the order bool, s32, f32... (the public decompilation's TriggerParam), so
+// bools at +0x08 (count) / +0x10 (pointers), sorted by hash. A bool flag (Flag<bool>): type byte 0 at +8, the value
+// byte at +0xB, the hash at +0xC. -1: unreadable.
+static bool gdt_bank(uint64_t *bank_out) {
+    uint64_t mgr = 0, vt = 0, holder = 0, bank = 0;
+    if (g_game_version != 190 || !read_ptr(R190(0x1e3b188), &mgr) || (mgr & 7) || !read_guest(mgr, &vt, 8) ||
+        vt != R190(0x1d210e0) || !read_ptr(mgr + 0xbe0, &holder) || (holder & 7) || !read_ptr(holder, &bank) || (bank & 7))
+        return false;
+    *bank_out = bank;
+    return true;
+}
+
+static int gdt_bool_by_hash(uint64_t bank, uint32_t hash) {
+    int32_t count = 0;
+    uint64_t arr = 0;
+    if (!hash || !read_guest(bank + 0x08, &count, 4) || count <= 0 || count > 400000 || !read_ptr(bank + 0x10, &arr) ||
+        (arr & 7))
+        return -1;
+    struct { uint64_t vt; uint8_t type, props, initial, value; uint32_t hash; } f;
+    int lo = 0, hi = count;
+    for (int step = 0; lo < hi && step < 24; step++) {
+        int mid = lo + (hi - lo) / 2;
+        uint64_t p = 0;
+        if (!read_ptr(arr + (uint64_t)mid * 8, &p) || (p & 7) || !read_guest(p, &f, sizeof f) || f.type != 0) return -1;
+        if (f.hash < hash) lo = mid + 1;
+        else hi = mid;
+    }
+    uint64_t p = 0;
+    if (lo >= count || !read_ptr(arr + (uint64_t)lo * 8, &p) || (p & 7) || !read_guest(p, &f, sizeof f) || f.type != 0 ||
+        f.hash != hash || f.value > 1)
+        return -1;
+    return f.value;
+}
+
+// [x, z, kind, state] per marker; state -1 unknown, 0 not discovered, 1 discovered, 2 completed shrine
+JNIEXPORT jfloatArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMapMarkers(JNIEnv *env, jclass cls) {
+    (void)cls;
+    const ThorMarker *mk = NULL;
+    int n = thor_map_markers(&mk);
+    if (n <= 0 || !mk) return NULL;
+    float *out = (float *)malloc((size_t)n * 4 * sizeof(float));
+    if (!out) return NULL;
+    uint64_t bank = 0;
+    bool have = !g_start_screen && g_guest_lo && gdt_bank(&bank);
+    int known = 0;
+    for (int i = 0; i < n; i++) {
+        int st = -1;
+        if (have) {
+            int d = mk[i].flag_hash ? gdt_bool_by_hash(bank, mk[i].flag_hash) : -1;
+            if (d >= 0) {
+                st = d;
+                known++;
+                if (d == 1 && mk[i].clear_hash && gdt_bool_by_hash(bank, mk[i].clear_hash) == 1) st = 2;
+            }
+        }
+        out[i * 4] = mk[i].x, out[i * 4 + 1] = mk[i].z, out[i * 4 + 2] = (float)mk[i].kind, out[i * 4 + 3] = (float)st;
+    }
+    static int logged;
+    if (have && logged < 3) {
+        logged++;
+        LOG("[thor] map markers: %d of %d flags readable\n", known, n);
+    }
+    jfloatArray a = (*env)->NewFloatArray(env, n * 4);
+    if (a) (*env)->SetFloatArrayRegion(env, a, 0, n * 4, out);
+    free(out);
+    return a;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeMapMarkerNames(JNIEnv *env, jclass cls) {
+    (void)cls;
+    const ThorMarker *mk = NULL;
+    int n = thor_map_markers(&mk);
+    jclass str = (*env)->FindClass(env, "java/lang/String");
+    if (n <= 0 || !mk || !str) return NULL;
+    jobjectArray arr = (*env)->NewObjectArray(env, n, str, NULL);
+    for (int i = 0; arr && i < n; i++) {
+        char name[160] = "";
+        if (!mk[i].msg[0] || !thor_lookup_place_name(mk[i].msg, name, sizeof name)) name[0] = 0;
+        jstring s = (*env)->NewStringUTF(env, name);
+        (*env)->SetObjectArrayElement(env, arr, i, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    return arr;
+}

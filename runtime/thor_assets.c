@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -67,6 +68,7 @@ static bool want_rom_path(const char *p) {
            !strncmp(p, "UI/StockItem/", 13) ||
            !strncmp(p, "Pack/Bootup_", 12) ||
            !strcmp(p, "Actor/ActorInfo.product.sbyml") ||
+           !strcmp(p, "Map/MainField/Static.smubin") ||
            !strcmp(p, "Pack/Bootup.pack");
 }
 
@@ -1232,4 +1234,93 @@ int thor_item_max_life(const char *actor) {
     }
     pthread_mutex_unlock(&g_life_lock);
     return r;
+}
+
+
+// ------------------------------------------------------------------ Map markers (Map/MainField/Static.smubin)
+// The world map's place markers: LocationMarker entries (Icon, MessageID, SaveFlag, Translate). Kinds: 1 shrine,
+// 2 stable, 3 shop / inn, 4 town / village, 5 other. The discovered flag is SaveFlag's game-data bool; a shrine's
+// completed flag is "Clear_<MessageID>". Names come from the place tables (thor_lookup_place_name).
+static ThorMarker *g_mk;
+static int g_mk_n;
+static bool g_mk_loaded;
+static uint64_t g_mk_try_ms;
+static pthread_mutex_t g_mk_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int marker_kind(const char *icon) {
+    if (!icon) return 5;
+    if (strstr(icon, "Dungeon")) return 1;
+    if (strstr(icon, "Hatago") || strstr(icon, "Stable")) return 2;
+    if (!strncmp(icon, "Shop", 4) || strstr(icon, "Yadoya") || strstr(icon, "Inn")) return 3;
+    if (strstr(icon, "Village") || strstr(icon, "Town") || strstr(icon, "City")) return 4;
+    return 5;
+}
+
+static const char *byml_str(BymlNode *h, const char *key) {
+    BymlNode *n = h ? byml_hash_get(h, key) : NULL;
+    return n && n->type == BYML_STRING ? n->v.str : NULL;
+}
+
+static float byml_num(BymlNode *n) {
+    if (!n) return NAN;
+    return n->type == BYML_FLOAT ? n->v.f : n->type == BYML_INT ? (float)n->v.i : n->type == BYML_DOUBLE ? (float)n->v.d : NAN;
+}
+
+static void load_markers_locked(void) {
+    if (g_mk_loaded) return;
+    uint64_t now_ms = plat_now_ns() / 1000000ull;
+    if (g_mk_try_ms && now_ms - g_mk_try_ms < 15000ull) return;
+    g_mk_try_ms = now_ms;
+    size_t raw_n = 0;
+    uint8_t *raw = read_rom_file("Map/MainField/Static.smubin", &raw_n);
+    if (!raw) return;
+    size_t dn = 0;
+    uint8_t *dec = (raw_n >= 16 && !memcmp(raw, "Yaz0", 4)) ? yaz0_decompress(raw, raw_n, &dn) : NULL;
+    Byml b;
+    bool ok = byml_read(dec ? dec : raw, dec ? dn : raw_n, &b);
+    free(dec);
+    free(raw);
+    if (!ok) return;
+    BymlNode *arr = byml_hash_get(&b.root, "LocationMarker");
+    int kinds[6] = {0};
+    char icons_seen[400] = "";
+    if (arr && arr->type == BYML_ARRAY) {
+        g_mk = (ThorMarker *)calloc((size_t)arr->v.arr.n + 1, sizeof(ThorMarker));
+        for (int i = 0; g_mk && i < arr->v.arr.n; i++) {
+            BymlNode *e = byml_arr_at(arr, i);
+            BymlNode *tr = e ? byml_hash_get(e, "Translate") : NULL;
+            float x = tr ? byml_num(byml_hash_get(tr, "X")) : NAN, z = tr ? byml_num(byml_hash_get(tr, "Z")) : NAN;
+            if (!isfinite(x) || !isfinite(z)) continue;
+            const char *icon = byml_str(e, "Icon"), *msg = byml_str(e, "MessageID"), *flag = byml_str(e, "SaveFlag");
+            ThorMarker *m = &g_mk[g_mk_n];
+            m->x = x, m->z = z, m->kind = marker_kind(icon);
+            snprintf(m->msg, sizeof m->msg, "%s", msg ? msg : "");
+            snprintf(m->icon, sizeof m->icon, "%s", icon ? icon : "");
+            m->flag_hash = flag && flag[0] ? botw_name_hash(flag) : 0;
+            if (m->kind == 1 && msg && msg[0]) {
+                char clr[96];
+                snprintf(clr, sizeof clr, "Clear_%s", msg);
+                m->clear_hash = botw_name_hash(clr);
+            }
+            kinds[m->kind]++;
+            if (icon && !strstr(icons_seen, icon) && strlen(icons_seen) + strlen(icon) + 2 < sizeof icons_seen) {
+                strcat(icons_seen, icon);
+                strcat(icons_seen, " ");
+            }
+            g_mk_n++;
+        }
+    }
+    byml_free(&b);
+    g_mk_loaded = g_mk_n > 0;
+    LOG("[thor] map markers: %d (shrines %d, stables %d, shops %d, towns %d, other %d); icons: %s\n", g_mk_n, kinds[1],
+        kinds[2], kinds[3], kinds[4], kinds[5], icons_seen);
+}
+
+int thor_map_markers(const ThorMarker **out) {
+    pthread_mutex_lock(&g_mk_lock);
+    load_markers_locked();
+    int n = g_mk_n;
+    pthread_mutex_unlock(&g_mk_lock);
+    *out = g_mk;  // (filled once, never freed: safe to read after the lock)
+    return n;
 }

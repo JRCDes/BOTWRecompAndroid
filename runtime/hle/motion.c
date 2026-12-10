@@ -354,12 +354,29 @@ static void bias_update(GyroBias *b, const float d[3], const float accel[3], boo
 // deliberate turns pass. A soft knee, scale = m^2 / (m^2 + k^2), with no hard dead zone: the old gate zeroed everything
 // under ~0.5 deg/s and then ramped steeply, so fine bow / scope aiming stuck and then jumped (choppy small movements).
 // At m = k half the motion passes; at 3k 90%; at 6k 97%. Only near-rest jitter (well under k) is cut, smoothly.
+// The knee is judged on a short running average of the speed (~40 ms), not each sample: per-sample, hand tremor
+// during slow aiming kept flipping the scale between "cut" and "pass", which felt choppy. The knee is also about half
+// of before, and the Status page's "Gyro fine" setting scales it (steady 1.6x, balanced 1x, fine 0.45x).
 static void apply_zero_drift(float w[3], bool phone, bool bias_ready) {
-    static const float mode_k[3] = {0.0012f, 0.0025f, 0.0040f};
+    static const float mode_k[3] = {0.0006f, 0.0012f, 0.0020f};
+    static const float fine_mul[3] = {1.6f, 1.0f, 0.45f};
+    static float avg2[2] = {-1.f, -1.f};
+    static uint64_t last_ns[2];
     int mode = m_zero_drift_mode >= 0 && m_zero_drift_mode <= 2 ? m_zero_drift_mode : 1;
-    float k = mode_k[mode] + (phone ? 0.0008f : 0.0f) + (bias_ready ? 0.0f : 0.0015f);
+    int fine = g_settings.gyro_fine >= 0 && g_settings.gyro_fine <= 2 ? g_settings.gyro_fine : 1;
+    float k = (mode_k[mode] + (phone ? 0.0004f : 0.0f)) * fine_mul[fine] + (bias_ready ? 0.0f : 0.0015f);
     float m2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
-    float scale = m2 / (m2 + k * k);
+    int s = phone ? 1 : 0;
+    uint64_t now = SDL_GetTicksNS();
+    float dt = last_ns[s] ? (float)(now - last_ns[s]) / 1e9f : 0.005f;
+    last_ns[s] = now;
+    if (dt > 0.25f || avg2[s] < 0.f) avg2[s] = m2;
+    else {
+        float a = 1.0f - expf(-dt / 0.040f);
+        avg2[s] += (m2 - avg2[s]) * a;
+    }
+    float m2s = avg2[s] > m2 ? avg2[s] : m2;  // (a sudden turn passes at once; only the release is smoothed)
+    float scale = m2s / (m2s + k * k);
     w[0] *= scale, w[1] *= scale, w[2] *= scale;
 }
 
