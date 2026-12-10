@@ -1285,7 +1285,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         private HeartsView hudHearts;
         private SheikahMapView hudMap;
         private GearTile hudWeapon, hudBow, hudShield, hudArrows;
-        private TextView hudPlace, hudInfo;
+        private TextView hudPlace, hudInfo, hudEnv;
+        private StaminaRing hudStamina;
 
         // Map
         private FrameLayout pageMap;
@@ -1477,6 +1478,20 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
             hudHearts = new HeartsView(getContext());
             page.addView(hudHearts, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
 
+            // Stamina wheel + time, weather (now and forecast), temperature and the Sheikah Sensor
+            LinearLayout envRow = new LinearLayout(getContext());
+            envRow.setOrientation(LinearLayout.HORIZONTAL);
+            envRow.setGravity(Gravity.CENTER_VERTICAL);
+            hudStamina = new StaminaRing(getContext());
+            envRow.addView(hudStamina, new LinearLayout.LayoutParams(dp(40), dp(40)));
+            hudEnv = makeText(15f, P_CREAM);
+            hudEnv.setMaxLines(1);
+            hudEnv.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            elp.leftMargin = dp(10);
+            envRow.addView(hudEnv, elp);
+            page.addView(envRow, fillWidthMargin(0, dp(2), 0, 0));
+
             LinearLayout body = new LinearLayout(getContext());
             body.setOrientation(LinearLayout.HORIZONTAL);
 
@@ -1616,6 +1631,81 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
         }
 
         /** Hearts in quarters: red containers, then temporary yellow ones; empty containers dimmed. */
+        /** The stamina wheel: green arc for what's left (over 1 full wheel the extra shows as a second ring). */
+        private final class StaminaRing extends View {
+            private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG), fg = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final RectF box = new RectF();
+            private float now = -1, max = -1;
+
+            StaminaRing(Context c) {
+                super(c);
+                bg.setStyle(Paint.Style.STROKE);
+                fg.setStyle(Paint.Style.STROKE);
+                fg.setStrokeCap(Paint.Cap.ROUND);
+                bg.setColor(0x40FFFFFF);
+            }
+
+            void set(float n, float m) {
+                if (n == now && m == max) return;
+                now = n;
+                max = m;
+                invalidate();
+            }
+
+            @Override
+            protected void onDraw(Canvas c) {
+                float w = Math.min(getWidth(), getHeight()), sw = w * 0.16f;
+                bg.setStrokeWidth(sw);
+                fg.setStrokeWidth(sw);
+                box.set(sw, sw, w - sw, w - sw);
+                c.drawOval(box, bg);
+                if (now < 0 || max <= 0) return;
+                // The game's base wheel is 1000 points; more wheels come from stamina vessels.
+                float frac = Math.min(1f, now / Math.max(1f, Math.min(max, 1000f)));
+                fg.setColor(now < max * 0.25f ? 0xFFE05A3A : 0xFF7FD957);
+                c.drawArc(box, -90f, 360f * frac, false, fg);
+                if (now > 1000f) {
+                    box.inset(sw * 1.1f, sw * 1.1f);
+                    fg.setColor(0xFFC8F07A);
+                    c.drawArc(box, -90f, 360f * Math.min(1f, (now - 1000f) / 1000f), false, fg);
+                }
+            }
+        }
+
+        private static final String[] WEATHER = {"Clear", "Cloudy", "Rain", "Storm", "Snow"};
+        private static final String[] WEATHER_ICON = {"\u2600", "\u2601", "\u2614", "\u26A1", "\u2744"};
+
+        /** One line: 7:30 AM · ☀ Clear → ☁ ☔ · 18°C · Sensor on (shrine). Missing pieces are left out. */
+        private String envLine(JSONObject st) {
+            StringBuilder b = new StringBuilder();
+            int min = st.optInt("minutes", -1);
+            if (min >= 0) {
+                int hr = min / 60, m = min % 60, h12 = hr % 12 == 0 ? 12 : hr % 12;
+                b.append(String.format(Locale.ROOT, "%d:%02d %s", h12, m, hr < 12 ? "AM" : "PM"));
+            }
+            JSONArray fc = st.optJSONArray("fc");
+            if (fc != null && fc.length() == 5 && fc.optInt(0, -1) >= 0) {
+                int k = Math.min(4, fc.optInt(0));
+                if (b.length() > 0) b.append("  \u00B7  ");
+                b.append(WEATHER_ICON[k]).append(' ').append(WEATHER[k]).append("  \u2192");
+                for (int i = 1; i < 5; i++) {
+                    int f = fc.optInt(i, -1);
+                    if (f >= 0 && f <= 4) b.append(' ').append(WEATHER_ICON[f]);
+                }
+            }
+            double t = st.optDouble("tempC", -999);
+            if (t > -200) {
+                if (b.length() > 0) b.append("  \u00B7  ");
+                b.append(String.format(Locale.ROOT, "%.0f\u00B0C", t));
+            }
+            int sensor = st.optInt("sensor", -1);
+            if (sensor >= 0) {
+                if (b.length() > 0) b.append("  \u00B7  ");
+                b.append(sensor == 0 ? "Sensor off" : "Sensor on");
+            }
+            return b.length() == 0 ? "Time / weather: waiting for the game" : b.toString();
+        }
+
         private final class HeartsView extends View {
             private final Paint full = new Paint(Paint.ANTI_ALIAS_FLAG), empty = new Paint(Paint.ANTI_ALIAS_FLAG),
                     yellow = new Paint(Paint.ANTI_ALIAS_FLAG), edge = new Paint(Paint.ANTI_ALIAS_FLAG),
@@ -2496,6 +2586,8 @@ final class ThorPresentation implements DisplayManager.DisplayListener {
                 miniMap.reprobeIfNeeded();
                 hudMap.reprobeIfNeeded();
                 hudHearts.set(st.optInt("life", -1), st.optInt("lifeMax", -1), st.optInt("lifeBase", -1));
+                hudStamina.set((float) st.optDouble("stam", -1), (float) st.optDouble("stamMax", -1));
+                setTextIfChanged(hudEnv, envLine(st));
                 updateMapFollowButton();
 
                 int litCount = lit >= 0 ? Integer.bitCount(lit & 0x7FFF) : -1;

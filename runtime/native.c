@@ -570,32 +570,43 @@ uint64_t rt_durability_life_arg(uint64_t life_ptr) {
 }
 static int fix_durability_arg(Cpu *c) { c->x[1] = rt_durability_life_arg(c->x[0]); return 3; }
 
-// Eat probe (1.9.0, temporary): three PauseMenuDataMgr functions that lower an item's count (0x7000d93320,
-// 0x7000d93814, 0x7000d9f0e8). Eating once from the game's own menu shows which is "use this food" and who calls it:
-// each caller is logged once (logcat "[eat-probe]") with x1 / x2; when x1 is one of the pouch's items, its name.
-void rt_pouch_probe(const char *what, uint64_t lr, uint64_t self, uint64_t a1, uint64_t a2) {
-    static uint64_t seen[64];
-    static int nseen;
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&lock);
-    bool fresh = true;
-    for (int i = 0; i < nseen; i++)
-        if (seen[i] == (lr ^ (uint64_t)(uintptr_t)what)) { fresh = false; break; }
-    if (fresh && nseen < 64) seen[nseen++] = lr ^ (uint64_t)(uintptr_t)what;
-    pthread_mutex_unlock(&lock);
-    if (!fresh) return;
-    char name[48] = "";
-    uint64_t lo = self + 0x98, hi = lo + 420ull * 0x298ull;
-    if (a1 >= lo && a1 < hi && (a1 - lo) % 0x298ull == 0) {  // a PouchItem of this manager: its name at +0x3C
-        const char *s = (const char *)(uintptr_t)(a1 + 0x3c);
-        for (int i = 0; i < 47 && s[i] >= 0x20 && s[i] < 0x7f; i++) name[i] = s[i], name[i + 1] = 0;
+// Call-chain probe (1.9.0, temporary): PauseMenuDataMgr's equip (0x7000d93168) and the three functions that lower an
+// item's count (0x7000d93320 / 0x7000d93814 / 0x7000d9f0e8). Every call is logged (logcat "[chain-probe]", at most 600
+// lines a run) with the time, x1 / x2 (and, when x1 is one of the pouch's items, its name) and up to 7 return addresses:
+// x30, then the saved ones along the x29 frame records. Swapping with the wheel, eating and firing an arrow each leave
+// their own chain - what direct equip and the bottom screen's eating need to call.
+void rt_chain_probe(const char *what, Cpu *c) {
+    static int lines;
+    if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) >= 600) return;
+    uint64_t chain[7] = {c->x[30]};
+    int n = 1;
+    uint64_t fp = c->x[29];
+    while (n < 7 && fp >= GUEST_LO && fp + 16 <= GUEST_HI && !(fp & 7)) {
+        uint64_t next = *(const uint64_t *)(uintptr_t)fp, lr = *(const uint64_t *)(uintptr_t)(fp + 8);
+        if (!lr) break;
+        chain[n++] = lr;
+        if (next <= fp) break;
+        fp = next;
     }
-    LOG("[eat-probe] %s from %#llx self=%#llx x1=%#llx (%s) x2=%lld\n", what, (unsigned long long)lr,
-        (unsigned long long)self, (unsigned long long)a1, name[0] ? name : "-", (long long)(int32_t)a2);
+    char name[48] = "-";
+    uint64_t self = c->x[0], a1 = c->x[1], lo = self + 0x98, hi = lo + 420ull * 0x298ull;
+    if (self >= GUEST_LO && hi <= GUEST_HI && a1 >= lo && a1 < hi && (a1 - lo) % 0x298ull == 0) {
+        const char *s = (const char *)(uintptr_t)(a1 + 0x3c);
+        int i = 0;
+        for (; i < 47 && s[i] >= 0x20 && s[i] < 0x7f; i++) name[i] = s[i];
+        name[i ? i : 1] = 0;
+    }
+    char text[200];
+    int o = 0;
+    for (int i = 0; i < n && o < (int)sizeof text - 20; i++)
+        o += snprintf(text + o, sizeof text - (size_t)o, " %#llx", (unsigned long long)(chain[i] - MAIN_BASE + 0x7000000000ull));
+    LOG("[chain-probe] %llu ms %s x1=%#llx (%s) x2=%lld chain:%s\n", (unsigned long long)(plat_now_ns() / 1000000ull),
+        what, (unsigned long long)a1, name, (long long)(int32_t)c->x[2], text);
 }
-static int probe_eat_a(Cpu *c) { rt_pouch_probe("count A", c->x[30], c->x[0], c->x[1], c->x[2]); c->x[20] = c->x[0]; return 3; }
-static int probe_eat_b(Cpu *c) { rt_pouch_probe("count B", c->x[30], c->x[0], c->x[1], c->x[2]); c->x[19] = c->x[0]; return 3; }
-static int probe_eat_c(Cpu *c) { rt_pouch_probe("count C", c->x[30], c->x[0], c->x[1], c->x[2]); c->x[21] = c->x[0]; return 3; }
+static int probe_eat_a(Cpu *c) { rt_chain_probe("count A", c); c->x[20] = c->x[0]; return 3; }
+static int probe_eat_b(Cpu *c) { rt_chain_probe("count B", c); c->x[19] = c->x[0]; return 3; }
+static int probe_eat_c(Cpu *c) { rt_chain_probe("count C", c); c->x[21] = c->x[0]; return 3; }
+static int probe_equip(Cpu *c) { rt_chain_probe("equip", c); return 0; }
 typedef struct { int version; uint64_t addr, alt; uint32_t word; int (*fn)(Cpu *); const char *what; } Fix;
 static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset in main)
     {100, 0x70010c1aa0, 0x70010c1ad8, 0xf9400008, fix_clustered_100, "ClusteredRenderer teardown"},
@@ -656,6 +667,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {190, 0x7000d93344, 0, 0xaa0003f4, probe_eat_a, "eat probe A"},
     {190, 0x7000d93838, 0, 0xaa0003f3, probe_eat_b, "eat probe B"},
     {190, 0x7000d9f110, 0, 0xaa0003f5, probe_eat_c, "eat probe C"},
+    {190, 0x7000d93168, 0, 0xb9401828, probe_equip, "equip probe"},
     {190, 0x700151d494, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {190, 0x7000eb4a44, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {190, 0x7000eb2d5c, 0, 0x2d470801, fix_lookat, "view camera (co-op names)"},

@@ -545,6 +545,95 @@ static bool read_hearts_safe(uint64_t info, uint64_t actor, int *life, int *max_
     return true;
 }
 
+// ---- HUD page readings (1.9.0 only; each object's vtable must be this build's, every value range-checked)
+#define R190(x) (MAIN_BASE + (uint64_t)(x))
+
+// Weather now + forecast and temperature: the world manager (*(0x1e57580), vtable 0x1d518e0) holds 9 sub-managers
+// (+0x5c0 count/capacity 9, +0x5c8 their array); [3] the weather one (vtable 0x1d51020: 5 forecast slots, bytes at
+// +0x284, 0..8), [4] the temperature one (vtable 0x1d50d78: +0x40 the shown temperature in C, +0x20 / +0x60 the base and
+// the instant one). Kinds out: 0 clear, 1 cloudy, 2 rain, 3 thunder, 4 snow (rain shows as snow at -2 C or below).
+static bool read_environment_safe(float *temp_c, int forecast[5]) {
+    if (g_game_version != 190) return false;
+    uint64_t world = 0, vt = 0, arr = 0, wx = 0, tp = 0;
+    int32_t count = 0, capn = 0;
+    if (!read_ptr(R190(0x1e57580), &world) || (world & 7) || !read_guest(world, &vt, 8) || vt != R190(0x1d518e0) ||
+        !read_guest(world + 0x5c0, &count, 4) || !read_guest(world + 0x5c4, &capn, 4) || count != 9 || capn != 9 ||
+        !read_ptr(world + 0x5c8, &arr) || (arr & 7) || !read_ptr(arr + 24, &wx) || (wx & 7) ||
+        !read_guest(wx, &vt, 8) || vt != R190(0x1d51020) || !read_ptr(arr + 32, &tp) || (tp & 7) ||
+        !read_guest(tp, &vt, 8) || vt != R190(0x1d50d78))
+        return false;
+    uint8_t fc[5];
+    float t = 0, base = 0, inst = 0;
+    if (!read_guest(wx + 0x284, fc, 5) || !read_guest(tp + 0x40, &t, 4) || !read_guest(tp + 0x20, &base, 4) ||
+        !read_guest(tp + 0x60, &inst, 4) || !isfinite(t) || t < -100.f || t > 100.f || !isfinite(base) || !isfinite(inst))
+        return false;
+    static const int kind[9] = {0, 1, 2, 2, 4, 4, 3, 3, 2};
+    for (int i = 0; i < 5; i++) {
+        if (fc[i] > 8) return false;
+        int k = kind[fc[i]];
+        forecast[i] = (k == 2 && (base <= -2.f || inst <= -2.f)) ? 4 : k;
+    }
+    *temp_c = t;
+    return true;
+}
+
+// Time of day: the game data's float flag hashed 0x9c79a188 (0..360 degrees, 15 an hour). The float flags: the game
+// data manager (*(0x1e3b188), vtable 0x1d210e0) +0xbe0 -> holder -> bank: +0x28 its count, +0x30 an array of pointers
+// to flags sorted by hash (vtable 0x1d21bb0, type byte 2 at +8, min / max / value floats at +0x10 / +0x14 / +0x18,
+// hash at +0x1c). Minutes since midnight, or -1.
+static int read_time_minutes_safe(void) {
+    if (g_game_version != 190) return -1;
+    uint64_t mgr = 0, vt = 0, holder = 0, bank = 0, arr = 0;
+    int32_t count = 0;
+    if (!read_ptr(R190(0x1e3b188), &mgr) || (mgr & 7) || !read_guest(mgr, &vt, 8) || vt != R190(0x1d210e0) ||
+        !read_ptr(mgr + 0xbe0, &holder) || (holder & 7) || !read_ptr(holder, &bank) || (bank & 7) ||
+        !read_guest(bank + 0x28, &count, 4) || count <= 0 || count > 200000 || !read_ptr(bank + 0x30, &arr) || (arr & 7))
+        return -1;
+    struct { uint64_t vt; uint8_t type, props, pad[2]; float initial, min, max, value; uint32_t hash; } f;
+    int lo = 0, hi = count;
+    for (int step = 0; lo < hi && step < 20; step++) {
+        int mid = lo + (hi - lo) / 2;
+        uint64_t p = 0;
+        if (!read_ptr(arr + (uint64_t)mid * 8, &p) || (p & 7) || !read_guest(p, &f, sizeof f) || f.vt != R190(0x1d21bb0) ||
+            f.type != 2)
+            return -1;
+        if (f.hash < 0x9c79a188u) lo = mid + 1;
+        else hi = mid;
+    }
+    uint64_t p = 0;
+    if (lo >= count || !read_ptr(arr + (uint64_t)lo * 8, &p) || (p & 7) || !read_guest(p, &f, sizeof f) ||
+        f.vt != R190(0x1d21bb0) || f.hash != 0x9c79a188u || f.min != 0.f || f.max != 360.f || !isfinite(f.value) ||
+        f.value < 0.f || f.value > 360.f)
+        return -1;
+    return ((int)(f.value * 4.f)) % 1440;
+}
+
+// Stamina: PlayerInfo (vtable 0x1cd7b90) +0xa4 now, +0xa8 its maximum; the player actor (vtable 0x1cd7bb8). Floats.
+static bool read_stamina_safe(uint64_t info, uint64_t actor, float *now, float *max) {
+    if (g_game_version != 190 || !info || !actor) return false;
+    uint64_t vt = 0, avt = 0;
+    float n = 0, m = 0;
+    if (!read_guest(info, &vt, 8) || vt != R190(0x1cd7b90) || !read_guest(actor, &avt, 8) || avt != R190(0x1cd7bb8) ||
+        !read_guest(info + 0xa4, &n, 4) || !read_guest(info + 0xa8, &m, 4) || !isfinite(n) || !isfinite(m) || m <= 0 ||
+        m > 100000.f || n < 0 || n > m * 3.f)
+        return false;
+    *now = n, *max = m;
+    return true;
+}
+
+// The Sheikah Sensor: in the world-map object (as the reveal mask), +0x38ac on/off and +0x38a8 what it looks for.
+static int read_sensor_safe(int *mode) {
+    if (g_game_version != 190) return -1;
+    uint64_t obj = 0, vt = 0;
+    int32_t m = 0;
+    uint8_t on = 0;
+    if (!read_ptr(R190(0x1e17ef8), &obj) || (obj & 7) || !read_guest(obj, &vt, 8) || vt != R190(0x1cdd6c8) ||
+        !read_guest(obj + 0x38a8, &m, 4) || !read_guest(obj + 0x38ac, &on, 1) || on > 1 || m < 0 || m > 64)
+        return -1;
+    *mode = m;
+    return on;
+}
+
 // The map screen's own record of revealed tower regions: a 15-bit mask (bit i = MapTower_(i+1)) kept in the
 // world-map object, which is what the game itself uses to pick the fogged or revealed map art.
 // Exact-build addresses; anything that does not look right returns -1.
@@ -683,6 +772,14 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         if (!read_map_markers_safe(marks, sizeof marks)) snprintf(marks, sizeof marks, "[]");
         if (!read_hearts_safe(info, actor, &life, &life_max, &life_base)) life = life_max = life_base = -1;
     }
+    float temp_c = -999.f, stam = -1.f, stam_max = -1.f;
+    int forecast[5] = {-1, -1, -1, -1, -1}, minutes = -1, sensor = -1, sensor_mode = -1;
+    if (in_game && have_world) {
+        if (!read_environment_safe(&temp_c, forecast)) temp_c = -999.f, forecast[0] = -1;
+        minutes = read_time_minutes_safe();
+        if (!read_stamina_safe(info, actor, &stam, &stam_max)) stam = stam_max = -1.f;
+        sensor = read_sensor_safe(&sensor_mode);
+    }
     int eq_max[4] = {-1, -1, -1, -1};
     for (int i = 0; i < 3; i++)
         if (eq[i][0]) {
@@ -712,7 +809,8 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         "\"swordA\":\"%s\",\"bowA\":\"%s\",\"shieldA\":\"%s\",\"arrowsA\":\"%s\","
         "\"swordV\":%d,\"bowV\":%d,\"shieldV\":%d,\"arrowsV\":%d,"
         "\"lit\":%d,\"towerSrc\":\"%s\",\"place\":\"%s\",\"diag\":\"%s\","
-        "\"swordM\":%d,\"bowM\":%d,\"shieldM\":%d,\"life\":%d,\"lifeMax\":%d,\"lifeBase\":%d,\"marks\":%s}",
+        "\"swordM\":%d,\"bowM\":%d,\"shieldM\":%d,\"life\":%d,\"lifeMax\":%d,\"lifeBase\":%d,\"marks\":%s,"
+        "\"minutes\":%d,\"tempC\":%.1f,\"fc\":[%d,%d,%d,%d,%d],\"stam\":%.1f,\"stamMax\":%.1f,\"sensor\":%d,\"sensorMode\":%d}",
         in_game ? "true" : "false", g_game_version, cached_fps, vk_frame_gpu_ms(), gpu_esc,
         g_settings.fps_mode, fps_mode_now(), g_settings.show_fps ? "true" : "false",
         g_settings.shadows ? "true" : "false", g_settings.thermal_cap ? "true" : "false", g_settings.dual_screen,
@@ -723,7 +821,8 @@ JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_ThorPresentation_nativeComp
         rune, eq_esc[0], eq_esc[1], eq_esc[2], eq_esc[3],
         eq[0], eq[1], eq[2], eq[3], eq_val[0], eq_val[1], eq_val[2], eq_val[3],
         lit, tower_src, place_esc, diag_esc,
-        eq_max[0], eq_max[1], eq_max[2], life, life_max, life_base, marks);
+        eq_max[0], eq_max[1], eq_max[2], life, life_max, life_base, marks,
+        minutes, temp_c, forecast[0], forecast[1], forecast[2], forecast[3], forecast[4], stam, stam_max, sensor, sensor_mode);
     return (*env)->NewStringUTF(env, out);
 }
 
